@@ -1,0 +1,7 @@
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+client/zamp_blobs.h
