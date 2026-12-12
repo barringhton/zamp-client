@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
@@ -29,6 +32,8 @@ namespace Zamp
 
 	public class Launcher : Form
 	{
+		const string CLIENT_VERSION = "v1.0.1";
+		const string GITHUB_REPO = "barringhton/zamp-client";
 		readonly ListBox list = new ListBox();
 		readonly TextBox nick = new TextBox();
 		readonly TextBox address = new TextBox();
@@ -45,7 +50,7 @@ namespace Zamp
 			root = AppDomain.CurrentDomain.BaseDirectory;
 			game = FindGame();
 			favPath = Path.Combine(root, "favorites.json");
-			Text = "Zombie Andreas Multiplayer";
+			Text = "Zombie Andreas Multiplayer (" + CLIENT_VERSION + ")";
 			Width = 560;
 			Height = 460;
 			FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -79,6 +84,171 @@ namespace Zamp
 			AddGpuChoice();
 			LoadFavs();
 			ShowFavs();
+			Shown += delegate { CheckForUpdatesAsync(); };
+		}
+
+		static bool IsRussianUI()
+		{
+			string n = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
+			return n == "ru" || n == "uk" || n == "be" || n == "kk";
+		}
+
+		static Version ParseVer(string tag)
+		{
+			if (string.IsNullOrEmpty(tag)) return null;
+			string s = tag.Trim().TrimStart('v', 'V');
+			int dash = s.IndexOf('-');
+			if (dash > 0) s = s.Substring(0, dash);
+			Version v;
+			return Version.TryParse(s, out v) ? v : null;
+		}
+
+		void CheckForUpdatesAsync()
+		{
+			var t = new Thread(delegate()
+			{
+				try
+				{
+					ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+					using (var wc = new WebClient())
+					{
+						wc.Headers.Add("User-Agent", "ZAMP-Launcher/" + CLIENT_VERSION);
+						wc.Headers.Add("Accept", "application/vnd.github+json");
+						string json = wc.DownloadString("https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest");
+						var ser = new JavaScriptSerializer();
+						var obj = ser.DeserializeObject(json) as Dictionary<string, object>;
+						if (obj == null || !obj.ContainsKey("tag_name")) return;
+						string tag = Convert.ToString(obj["tag_name"]);
+						var remoteV = ParseVer(tag);
+						var localV = ParseVer(CLIENT_VERSION);
+						if (remoteV == null || localV == null || remoteV <= localV) return;
+
+						string zipUrl = null;
+						object assetsObj;
+						if (obj.TryGetValue("assets", out assetsObj))
+						{
+							var assets = assetsObj as object[];
+							if (assets != null)
+							{
+								foreach (var aObj in assets)
+								{
+									var a = aObj as Dictionary<string, object>;
+									if (a == null) continue;
+									string nm = a.ContainsKey("name") ? Convert.ToString(a["name"]) : "";
+									string url = a.ContainsKey("browser_download_url") ? Convert.ToString(a["browser_download_url"]) : "";
+									if (nm.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(url))
+									{
+										zipUrl = url;
+										if (nm.Equals("ZAMP-client.zip", StringComparison.OrdinalIgnoreCase)) break;
+									}
+								}
+							}
+						}
+						if (string.IsNullOrEmpty(zipUrl)) return;
+						if (IsDisposed) return;
+						BeginInvoke(new Action(delegate() { PromptAndUpdate(tag, zipUrl); }));
+					}
+				}
+				catch { }
+			});
+			t.IsBackground = true;
+			t.Start();
+		}
+
+		void PromptAndUpdate(string newTag, string zipUrl)
+		{
+			bool ru = IsRussianUI();
+			string msg = ru
+				? "Доступна новая версия ZAMP: " + newTag + " (установлена " + CLIENT_VERSION + ").\n\nСкачать и обновить файлы клиента автоматически?"
+				: "A new ZAMP client version is available: " + newTag + " (installed " + CLIENT_VERSION + ").\n\nDownload and update automatically?";
+			string cap = ru ? "Обновление ZAMP" : "ZAMP Update";
+			if (MessageBox.Show(this, msg, cap, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+				return;
+
+			status.Text = ru ? ("Загрузка обновления " + newTag + "...") : ("Downloading update " + newTag + "...");
+			Enabled = false;
+			var t = new Thread(delegate()
+			{
+				try
+				{
+					ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+					string tmpZip = Path.Combine(Path.GetTempPath(), "zamp_update.zip");
+					string tmpDir = Path.Combine(Path.GetTempPath(), "zamp_update_extract");
+					if (File.Exists(tmpZip)) File.Delete(tmpZip);
+					if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true);
+					using (var wc = new WebClient())
+					{
+						wc.Headers.Add("User-Agent", "ZAMP-Launcher/" + CLIENT_VERSION);
+						wc.DownloadFile(zipUrl, tmpZip);
+					}
+					ZipFile.ExtractToDirectory(tmpZip, tmpDir);
+
+					string newExePending = null;
+					string selfExe = Process.GetCurrentProcess().MainModule.FileName;
+					foreach (string srcFile in Directory.GetFiles(tmpDir, "*", SearchOption.AllDirectories))
+					{
+						string rel = srcFile.Substring(tmpDir.Length).TrimStart('\\', '/');
+						string dst = Path.Combine(game, rel);
+						string dir = Path.GetDirectoryName(dst);
+						if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+						if (string.Equals(Path.GetFullPath(dst), Path.GetFullPath(selfExe), StringComparison.OrdinalIgnoreCase))
+						{
+							newExePending = dst + ".new";
+							File.Copy(srcFile, newExePending, true);
+						}
+						else
+						{
+							File.Copy(srcFile, dst, true);
+						}
+					}
+					try { File.Delete(tmpZip); } catch { }
+					try { Directory.Delete(tmpDir, true); } catch { }
+
+					if (!string.IsNullOrEmpty(newExePending))
+					{
+						string bat = Path.Combine(Path.GetTempPath(), "zamp_selfupd.cmd");
+						string script =
+							"@echo off\r\n" +
+							"ping 127.0.0.1 -n 2 >nul\r\n" +
+							"move /y \"" + newExePending + "\" \"" + selfExe + "\" >nul\r\n" +
+							"start \"\" \"" + selfExe + "\"\r\n" +
+							"del \"%~f0\"\r\n";
+						File.WriteAllText(bat, script, Encoding.Default);
+						Process.Start(new ProcessStartInfo
+						{
+							FileName = "cmd.exe",
+							Arguments = "/c \"" + bat + "\"",
+							WindowStyle = ProcessWindowStyle.Hidden,
+							CreateNoWindow = true,
+						});
+						BeginInvoke(new Action(delegate() { Application.Exit(); }));
+					}
+					else
+					{
+						BeginInvoke(new Action(delegate()
+						{
+							Enabled = true;
+							status.Text = ru ? ("Обновлено до " + newTag) : ("Updated to " + newTag);
+							MessageBox.Show(this,
+								ru ? ("Клиент обновлён до " + newTag + ".") : ("Client updated to " + newTag + "."),
+								cap, MessageBoxButtons.OK, MessageBoxIcon.Information);
+						}));
+					}
+				}
+				catch (Exception ex)
+				{
+					BeginInvoke(new Action(delegate()
+					{
+						Enabled = true;
+						status.Text = ru ? ("Ошибка обновления: " + ex.Message) : ("Update failed: " + ex.Message);
+						MessageBox.Show(this,
+							(ru ? "Не удалось установить обновление (закройте игру перед обновлением):\n" : "Update failed (close the game before updating):\n") + ex.Message,
+							cap, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+					}));
+				}
+			});
+			t.IsBackground = true;
+			t.Start();
 		}
 
 		// Only on machines with two GPUs; the items are GpuPreference 0, 1, 2.

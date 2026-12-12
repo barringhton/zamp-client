@@ -3,13 +3,18 @@ local mem = require 'zamp.mem'
 local A = {}
 
 local SLOTS = 20
--- Ped & target global arrays (20 slots each, 4 bytes per slot):
--- ZOMBSYS (0x3FF4/0x40F0), TANK (0x4198/0x41EC), CHARGER (0x45DC/0x4630), WITCH (0x4828/0x487C).
+-- Ped, target, targetFound, targetPlayer global arrays verified in 81.9e main.scm (20 slots each):
+--   ZOMBSYS (0x3FF4 / 0x40F0)
+--   TANK    (0x4198 / 0x41EC / 0x4240 / 0x4294)
+--   HUNTER  (0x4588)
+--   CHARGER (0x45DC / 0x4630 / 0x4684 / 0x46D8)
+--   WITCH   (0x4828 / 0x487C / 0x48D0 / 0x4924)
 local SLOT_GROUPS = {
-	{0x3FF4, 0x40F0},
-	{0x4198, 0x41EC},
-	{0x45DC, 0x4630},
-	{0x4828, 0x487C},
+	{0x3FF4, 0x40F0, nil,    nil,    false},
+	{0x4198, 0x41EC, 0x4240, 0x4294, true},
+	{0x4588, nil,    nil,    nil,    true},
+	{0x45DC, 0x4630, 0x4684, 0x46D8, true},
+	{0x4828, 0x487C, 0x48D0, 0x4924, true},
 }
 local NONE = -69
 local REACH = 50 -- m, ZOMBSYS's own pick radius
@@ -107,8 +112,12 @@ function A.tick(now, players, ents)
 	if versusMode then targets(players, ents, infCands, infBias, true) end
 	if #cands == 0 and #infCands == 0 then return end
 	for k in pairs(inZombSys) do inZombSys[k] = nil end
+	local pp0 = mem.playerPed()
+	local myAlive0 = pp0 ~= 0 and mem.f32(pp0 + mem.P_HEALTH) > 0
+	local myArea0 = pp0 ~= 0 and mem.u8(pp0 + mem.E_AREA) or 0
+	local myInf0 = isLocalInfected(base, pp0)
 	for gIdx, grp in ipairs(SLOT_GROUPS) do
-		local zArr, tArr = grp[1], grp[2]
+		local zArr, tArr, fArr, pArr, isSpec = grp[1], grp[2], grp[3], grp[4], grp[5]
 		for i = 0, SLOTS - 1 do
 			local tKey = gIdx * 64 + i
 			local zh = mem.i32(base + zArr + 4 * i)
@@ -116,10 +125,15 @@ function A.tick(now, players, ents)
 			if zp and zp ~= 0 then inZombSys[zp] = true end
 			if zp and zp ~= 0 and mem.f32(zp + mem.P_HEALTH) > 0 and mem.pedInCar(zp) == 0 then
 				local zArea = mem.u8(zp + mem.E_AREA)
-				local cur = mem.i32(base + tArr + 4 * i)
+				local cur = tArr and mem.i32(base + tArr + 4 * i) or NONE
 				local cp = ped(cur)
 				local curOk = cp and mem.u8(cp + mem.E_AREA) == zArea
-				local best, bd = nil, (curOk and dist2(zp, cp) or math.huge)
+				local bd = curOk and dist2(zp, cp) or math.huge
+				if myAlive0 and (not versusMode or not myInf0) and myArea0 == zArea then
+					local dm = dist2(zp, pp0)
+					if dm < bd then bd = dm end
+				end
+				local best = nil
 				for _, r in ipairs(cands) do
 					if mem.u8(r.ptr + mem.E_AREA) == zArea then
 						local d = dist2(zp, r.ptr)
@@ -132,16 +146,19 @@ function A.tick(now, players, ents)
 					end
 				end
 				if best then
-					if best.handle ~= cur then
+					if tArr and best.handle ~= cur then
 						mem.wi32(base + tArr + 4 * i, best.handle)
 						taskedAt[tKey] = nil
 					end
-					-- ZOMBSYS's own tasks (climbing, stumbling, feeding) run
-					-- without a kill task; only replace a kill task or nothing.
+					if fArr then mem.wi32(base + fArr + 4 * i, 1) end
+					if pArr then mem.wi32(base + pArr + 4 * i, 0) end
+					-- For special infected (Tank/Hunter/Charger/Witch), override chase/coord
+					-- tasks too so they actively pursue remote players instead of the owner.
 					local car = mem.pedInCar(best.ptr)
 					local want = car ~= 0 and car or best.ptr
 					local any, victim = mem.killTask(zp)
-					if victim ~= want and (victim ~= 0 or not any)
+					local canAssign = isSpec or victim ~= 0 or not any
+					if victim ~= want and canAssign
 						and now - (taskedAt[tKey] or -RETASK) >= RETASK then
 						taskedAt[tKey] = now
 						if car == 0 then

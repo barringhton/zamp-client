@@ -224,6 +224,8 @@ typedef struct {
     char  rel[160];
     float x, y, z;
     int   hasPos;
+    int   pendingPlay;
+    DWORD lastEmit;
 } Tracked3D;
 
 typedef struct {
@@ -245,9 +247,12 @@ static fn_BASS_ChannelSetAttribute   f_SetAttr = NULL;
 static fn_BASS_Apply3D               f_Apply3D = NULL;
 static fn_BASS_ChannelIsActive       f_IsActive = NULL;
 static fn_BASS_ChannelStop           f_ChanStop = NULL;
-#define MAX_REMOTE_AUDIO 14
+#define MAX_REMOTE_AUDIO 24
 static DWORD g_remoteAudio[MAX_REMOTE_AUDIO];
 static int   g_remoteAudioNext = 0;
+static volatile LONG g_dbgQueued = 0;
+static volatile LONG g_dbgPlayed = 0;
+static volatile LONG g_dbgPlayedOk = 0;
 
 static void *p_StreamCreateFile = NULL;
 static void *p_Set3DPos = NULL;
@@ -318,10 +323,27 @@ static DWORD __stdcall hk_StreamCreateFile(BOOL memFlag, const void *file, uint6
             strncpy(g_tracked[slot].rel, rel, sizeof(g_tracked[slot].rel) - 1);
             g_tracked[slot].rel[sizeof(g_tracked[slot].rel) - 1] = 0;
             g_tracked[slot].hasPos = 0;
+            g_tracked[slot].pendingPlay = 0;
+            g_tracked[slot].lastEmit = 0;
             LeaveCriticalSection(&g_cs);
         }
     }
     return h;
+}
+
+static void enqueue_tracked_locked(Tracked3D *t) {
+    DWORD now = GetTickCount();
+    if (t->lastEmit != 0 && (int)(now - t->lastEmit) < 220) return;
+    int next = (g_qTail + 1) % MAX_QUEUE;
+    if (next != g_qHead) {
+        memcpy(g_queue[g_qTail].rel, t->rel, sizeof(g_queue[g_qTail].rel));
+        g_queue[g_qTail].x = t->x;
+        g_queue[g_qTail].y = t->y;
+        g_queue[g_qTail].z = t->z;
+        g_qTail = next;
+        t->lastEmit = now;
+        InterlockedIncrement(&g_dbgQueued);
+    }
 }
 
 static BOOL __stdcall hk_Set3DPos(DWORD h, const BASS_3DVECTOR *pos, const BASS_3DVECTOR *ori, const BASS_3DVECTOR *vel) {
@@ -330,10 +352,16 @@ static BOOL __stdcall hk_Set3DPos(DWORD h, const BASS_3DVECTOR *pos, const BASS_
         EnterCriticalSection(&g_cs);
         for (int i = 0; i < MAX_TRACKED; i++) {
             if (g_tracked[i].handle == h) {
+                /* Verified live: CLEO passes BASS DirectSound (X, Z, Y) to BASS_ChannelSet3DPosition,
+                 * where pos->y is GTA SA height (Z) and pos->z is GTA SA Y. Swap back to GTA (X, Y, Z)! */
                 g_tracked[i].x = pos->x;
-                g_tracked[i].y = pos->y;
-                g_tracked[i].z = pos->z;
+                g_tracked[i].y = pos->z;
+                g_tracked[i].z = pos->y;
                 g_tracked[i].hasPos = 1;
+                if (g_tracked[i].pendingPlay && g_tracked[i].rel[0]) {
+                    g_tracked[i].pendingPlay = 0;
+                    enqueue_tracked_locked(&g_tracked[i]);
+                }
                 break;
             }
         }
@@ -347,14 +375,12 @@ static BOOL __stdcall hk_ChannelPlay(DWORD h, BOOL restart) {
     if (ok && h != 0 && !g_selfPlay) {
         EnterCriticalSection(&g_cs);
         for (int i = 0; i < MAX_TRACKED; i++) {
-            if (g_tracked[i].handle == h && g_tracked[i].hasPos && g_tracked[i].rel[0]) {
-                int next = (g_qTail + 1) % MAX_QUEUE;
-                if (next != g_qHead) {
-                    memcpy(g_queue[g_qTail].rel, g_tracked[i].rel, sizeof(g_queue[g_qTail].rel));
-                    g_queue[g_qTail].x = g_tracked[i].x;
-                    g_queue[g_qTail].y = g_tracked[i].y;
-                    g_queue[g_qTail].z = g_tracked[i].z;
-                    g_qTail = next;
+            if (g_tracked[i].handle == h && g_tracked[i].rel[0]) {
+                if (g_tracked[i].hasPos) {
+                    enqueue_tracked_locked(&g_tracked[i]);
+                } else {
+                    /* LinkToActor / LinkToVehicle calls BASS_ChannelSet3DPosition on the next tick */
+                    g_tracked[i].pendingPlay = 1;
                 }
                 break;
             }
@@ -482,6 +508,7 @@ static int __cdecl l_audio3d_play(lua_State *L) {
             f_ChanStop(g_remoteAudio[slot]);
         }
     }
+    InterlockedIncrement(&g_dbgPlayed);
     DWORD ch = o_StreamCreateFile(FALSE, full, 0, 0, BASS_STREAM_AUTOFREE);
     if (ch != 0) {
         if (f_SetAttr) {
@@ -490,6 +517,7 @@ static int __cdecl l_audio3d_play(lua_State *L) {
         }
         o_ChannelPlay(ch, TRUE);
         g_remoteAudio[(g_remoteAudioNext++) % MAX_REMOTE_AUDIO] = ch;
+        InterlockedIncrement(&g_dbgPlayedOk);
     }
     InterlockedDecrement(&g_selfPlay);
     f_pushboolean(L, ch != 0);
@@ -877,11 +905,19 @@ static int __cdecl l_heartbeat(lua_State *L) {
     return 0;
 }
 
+static int __cdecl l_audio3d_stats(lua_State *L) {
+    f_pushnumber(L, (double)g_dbgQueued);
+    f_pushnumber(L, (double)g_dbgPlayed);
+    f_pushnumber(L, (double)g_dbgPlayedOk);
+    return 3;
+}
+
 static int __cdecl audio3d_loader(lua_State *L) {
-    f_createtable(L, 0, 7);
+    f_createtable(L, 0, 8);
     f_pushcclosure(L, l_audio3d_init, 0);      f_setfield(L, -2, "init");
     f_pushcclosure(L, l_audio3d_poll, 0);      f_setfield(L, -2, "poll");
     f_pushcclosure(L, l_audio3d_play, 0);      f_setfield(L, -2, "play");
+    f_pushcclosure(L, l_audio3d_stats, 0);     f_setfield(L, -2, "stats");
     f_pushcclosure(L, l_heartbeat, 0);         f_setfield(L, -2, "heartbeat");
     f_pushcclosure(L, l_set_aim_pitch, 0);     f_setfield(L, -2, "setAimPitch");
     f_pushcclosure(L, l_set_god_mode, 0);      f_setfield(L, -2, "setGodMode");

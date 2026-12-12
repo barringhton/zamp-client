@@ -539,7 +539,7 @@ end
 
 local function readAnim(r)
 	local g, id, t, b, spd = r:i16(), r:i16(), r:u16(), r:u8(), r:u8()
-	if g < 0 or id < 0 then return nil end
+	if (g < 0 and g ~= -2) or id < 0 then return nil end
 	return {group = g, id = id, time = t % 32768 / 1000, held = t >= 32768, blend = b / 255, speed = spd / 64}
 end
 
@@ -1078,13 +1078,29 @@ local function playShot(r, count, ex, ey, ez, victim, shotW)
 	local nowSnd = clock()
 	local isRemoteNpc = r.id and r.id >= P.FIRST_WORLD_ID
 	local cx, cy, cz = call('getActiveCameraCoordinates')
-	local inRange = (not cx) or ((x - cx)^2 + (y - cy)^2 + (z - cz)^2 <= 95 * 95)
+	local dist2Cam = cx and ((x - cx)^2 + (y - cy)^2 + (z - cz)^2) or 0
+	local inRange = (not cx) or (dist2Cam <= 95 * 95)
 	if inRange and (not isRemoteNpc or not r.sndAt or nowSnd - r.sndAt >= 90) then
 		r.sndAt = nowSnd
+		local bassWep = proj.a3d and (
+			(w == 38 and 'AUDIO\\sounds\\weapons\\minigun.wav')
+			or ((w == 35 or w == 36) and 'AUDIO\\sounds\\weapons\\rocket1.wav')
+			or (w == 34 and 'AUDIO\\sounds\\weapons\\sniper.wav')
+			or (w == 24 and 'AUDIO\\sounds\\weapons\\magnum.wav')
+		) or nil
 		if inGunVeh then
 			pcall(proj.sound, 0xB6BC90, AE_WEAPON_FIRE, w, car)
-		elseif w == 38 then
-			addAudioEvent(ptr + P_WEAPON_AUDIO, AE_WEAPON_FIRE)
+		elseif bassWep then
+			-- Play heavy/high-priority remote weapons through bass.dll so GTA SA's 47 channels never drop them!
+			local sfxScale = mem.u8(0xBA6798) / 64.0
+			if sfxScale > 0.01 then
+				local d = math.sqrt(dist2Cam)
+				local att = d <= 10.0 and 1.0 or math.pow(math.max(0.0, 1.0 - (d - 10.0) / 85.0), 1.35)
+				local fv = sfxScale * att * 0.85
+				if fv > 0.02 then
+					pcall(proj.a3d.play, bassWep, x, y, z, fv)
+				end
+			end
 		elseif w >= 22 and w <= 37 then
 			pcall(proj.sound, 0xB6BC90, AE_WEAPON_FIRE, w, ptr)
 		else
@@ -2837,10 +2853,18 @@ local function holdAnim(assoc, flags, a)
 	end
 end
 
+local function isLoopNamed(name)
+	if not name then return false end
+	local lo = name:lower()
+	return lo:find('run') ~= nil or lo:find('walk') ~= nil or lo:find('slow') ~= nil
+		or lo:find('cry') ~= nil or lo:find('skydive') ~= nil or lo:find('cpr') ~= nil
+end
+
 local function playAnim(r, ptr, a, slot, tOverride)
 	proj.initNamedAnims()
 	local key = a and (a.group * 4096 + a.id) or -1
 	local targetTime = tOverride or (a and a.time)
+	local allowHold = (slot == 'animB')
 	if a and a.group == -2 and r[slot] ~= key then
 		local entry = proj.NAMED[a.id]
 		local h = proj.namedHashes[a.id]
@@ -2852,12 +2876,13 @@ local function playAnim(r, ptr, a, slot, tOverride)
 			elseif mem.u8(blk + 0x10) ~= 0 then
 				local hier = tonumber(mem.getAnimByHash(h, blk))
 				if hier >= 0x10000 then
-					local ok, assoc = pcall(mem.blendHier, clump, hier, 0x03, 8.0)
+					local fl = isLoopNamed(entry[2]) and 0x03 or 0x09
+					local ok, assoc = pcall(mem.blendHier, clump, hier, fl, 8.0)
 					if ok and tonumber(assoc) ~= 0 then
 						assoc = tonumber(assoc)
 						mem.setAnimTime(assoc, targetTime)
 						if a.speed and a.speed > 0 then mem.wf32(assoc + 0x24, a.speed) end
-						holdAnim(assoc, mem.u16(assoc + 0x2E), a)
+						if allowHold then holdAnim(assoc, mem.u16(assoc + 0x2E), a) end
 						r[slot] = key
 					end
 				end
@@ -2872,7 +2897,7 @@ local function playAnim(r, ptr, a, slot, tOverride)
 			if ok and assoc ~= 0 then
 				mem.setAnimTime(assoc, targetTime)
 				if a.speed and a.speed > 0 then mem.wf32(assoc + 0x24, a.speed) end
-				holdAnim(assoc, mem.u16(assoc + 0x2E), a)
+				if allowHold then holdAnim(assoc, mem.u16(assoc + 0x2E), a) end
 				r[slot] = key
 			end
 		end
@@ -2884,8 +2909,10 @@ local function playAnim(r, ptr, a, slot, tOverride)
 			if a.speed and a.speed > 0 and math.abs((x.speed or 1) - a.speed) > 0.05 then
 				mem.wf32(x.ptr + 0x24, a.speed)
 			end
-			if a.held or bit.band(x.flags, 1) == 0 then
+			if allowHold and (a.held or bit.band(x.flags, 1) == 0) then
 				holdAnim(x.ptr, x.flags, a)
+			elseif not allowHold and bit.band(x.flags, 1) == 0 then
+				mem.w16(x.ptr + 0x2E, bit.bor(x.flags, 1))
 			elseif targetTime < x.time - 0.15 or math.abs(x.time - targetTime) > 0.20 then
 				mem.setAnimTime(x.ptr, targetTime)
 			end
@@ -2962,7 +2989,7 @@ function proj.playMeleeSwing(ptr, handle, sp, seq)
 	local h = tonumber(mem.keyHash(anim))
 	local hier = tonumber(mem.getAnimByHash(h, blk))
 	if hier < 0x10000 then return nil end
-	local ok, assoc = pcall(mem.blendHier, clump, hier, 0x01, 10.0)
+	local ok, assoc = pcall(mem.blendHier, clump, hier, 0x09, 10.0)
 	if ok and tonumber(assoc) ~= 0 then
 		assoc = tonumber(assoc)
 		mem.setAnimTime(assoc, 0.0)
@@ -3191,6 +3218,10 @@ local function driveCopyPed(r, a, b, k, over)
 		local who = hitFrom(ptr)
 		local weapon = mem.i32(ptr + mem.P_HIT_WEAPON)
 		local part = mem.i32(ptr + mem.P_HIT_PART)
+		-- Bullet/melee hit on a remote zombie/NPC immediately interrupts its local swing so it staggers cleanly.
+		if not isPlayerCopy(ptr) and r.meleeUntil and (BASE_HP - hp) >= 1.5 then
+			r.meleeUntil, r.meleeHash = nil, nil
+		end
 		local targetAfk = r.id and r.id < P.FIRST_WORLD_ID and players[r.id] and players[r.id].afk
 		if who and weapon ~= proj.EXPLOSION and not targetAfk then
 			local dmg = BASE_HP - hp
@@ -3371,6 +3402,26 @@ local function driveCopyPed(r, a, b, k, over)
 	r.exitTryAt = nil
 	local x, y, z = interpPos(a, b, k, over)
 	local heading = lerpAngle(a.h, b.h, k)
+	-- Enforce GTA SA ped-capsule separation from local PLAYER_PED so remote zombies,
+	-- special infected, and NPCs never walk straight inside the player's body/backpack texture.
+	local pp = mem.playerPed()
+	if pp ~= 0 and mem.pedInCar(pp) == 0 and mem.u8(pp + mem.E_AREA) == wantArea then
+		local px, py, pz = mem.pos(pp)
+		if px and math.abs(z - pz) < 1.5 then
+			local sp = (r.spawn and #r.spawn >= 5) and r.spawn:byte(5) or 0
+			local minSep = (sp == 1 or sp == 3) and 1.15 or 0.88
+			local dx, dy = x - px, y - py
+			local d2 = dx * dx + dy * dy
+			if d2 < minSep * minSep then
+				if d2 > 0.0001 then
+					local inv = minSep / math.sqrt(d2)
+					x, y = px + dx * inv, py + dy * inv
+				else
+					x, y = px + math.sin(heading) * minSep, py - math.cos(heading) * minSep
+				end
+			end
+		end
+	end
 	mem.setPos(ptr, x, y, z)
 	mem.setHeadingMatrix(ptr, heading)
 	mem.wf32(ptr + mem.P_ROT, heading)
@@ -4013,9 +4064,11 @@ function W.onHit(rd)
 					return
 				end
 			end
-			-- Unified player-vs-NPC balance on remote NPC hits (matches hk_ComputeDmg):
-			-- 350 ms i-frames, cap guns to 12-18 HP and specials/zombies to 14-24 HP.
-			if nowH - npcDmg.lastRemoteAt < 350 then return end
+			-- Unified player-vs-NPC balance on remote NPC hits (matches local zombie/NPC damage):
+			-- 650 ms i-frames on melee/zombie packs (350 ms on guns), matching local hk_ComputeDmg + HUD_SYS.
+			local isGun = weapons.fireType(weapon) == 1
+			local iFrameMs = isGun and 350 or 650
+			if nowH - npcDmg.lastRemoteAt < iFrameMs then return end
 			npcDmg.lastRemoteAt = nowH
 			-- Immediately play the remote attacker zombie/special/melee NPC's swing animation
 			-- directly via BlendAnimation and protect it in driveCopyPed/trimAnims for 650 ms
@@ -4040,13 +4093,24 @@ function W.onHit(rd)
 			end
 			piece = 3
 			local maxHp = math.max(100, mem.f32(r.ptr + mem.P_MAXHP))
-			local isGun = weapons.fireType(weapon) == 1
 			local slot = weapons.slot(weapon)
-			local absCap = isGun and ((slot == 3 or slot == 6) and 18 or 12) or 24
-			local fracCap = isGun and 0.09 or 0.14
-			damage = math.min(damage * 0.70, math.min(absCap, maxHp * fracCap))
+			local absCap = isGun and ((slot == 3 or slot == 6) and 14 or 9) or 14
+			local fracCap = isGun and 0.08 or 0.10
+			local mult = isGun and 0.65 or 0.70
+			damage = math.min(damage * mult, math.min(absCap, maxHp * fracCap))
 		end
-		if r.key ~= 0 then pcall(camp.onHit, r.ptr, attacker, clock()) end
+		if r.key ~= 0 then
+			pcall(camp.onHit, r.ptr, attacker, clock())
+			-- Taking gunfire/melee damage interrupts an owned zombie/NPC's pending swing
+			-- so shooting a zombie staggers it instead of letting it bite uninterrupted.
+			if damage >= 2.0 then
+				local nowI = clock()
+				r.swingHitAt, r.swingTarget, r.swingDmg, r.swingWep = nil, nil, nil, nil
+				if not r.specHitAt or r.specHitAt < nowI - 400 then
+					r.specHitAt = nowI - 400
+				end
+			end
+		end
 		local before = mem.f32(r.ptr + mem.P_HEALTH) + mem.f32(r.ptr + mem.P_ARMOUR)
 		local lethal = r.key == 0 and damage >= before - 0.5
 		if lethal then
@@ -4153,37 +4217,76 @@ local function watchSpecialAttacks(now)
 	for _, r in pairs(mine) do
 		if r.kind == P.PED and r.key ~= 0 and r.id and r.handle and r.ptr and r.ptr ~= 0 then
 			local sp = spec.map[r.handle]
-			local isOrdZmb = not sp and mem.u32(r.ptr + mem.P_TYPE) == 23
-			if (sp or isOrdZmb) and mem.f32(r.ptr + mem.P_HEALTH) > 0 and mem.pedInCar(r.ptr) == 0 then
-				local reach = sp and 2.1 or 1.65
+			local pt = mem.u32(r.ptr + mem.P_TYPE)
+			local isOrdZmb = not sp and pt == 23
+			local isMeleeNpc = false
+			local meleeWep = 0
+			if not sp and not isOrdZmb and pt ~= 26 then
+				local sl = mem.u8(r.ptr + mem.P_SLOT)
+				local w = sl <= 12 and mem.i32(r.ptr + mem.P_WEAPONS + sl * mem.WEAPON_SIZE) or 0
+				if w <= 15 then
+					isMeleeNpc, meleeWep = true, w
+				end
+			end
+			if (sp or isOrdZmb or isMeleeNpc) and mem.f32(r.ptr + mem.P_HEALTH) > 0 and mem.pedInCar(r.ptr) == 0 then
+				local reach = (sp == 1 or sp == 3) and 2.25 or (sp and 2.0 or 1.65)
+				local minDist = (sp == 1 or sp == 3) and 1.20 or 0.96
 				local sx, sy, sz = mem.pos(r.ptr)
 				local sArea = mem.u8(r.ptr + mem.E_AREA)
 				if sx then
 					-- Stage 2 (impact): complete pending windup swing if target is still in range.
 					if r.swingHitAt and now >= r.swingHitAt then
-						local tid, tdmg = r.swingTarget, r.swingDmg
-						r.swingHitAt, r.swingTarget, r.swingDmg = nil, nil, nil
+						local tid, tdmg, twep = r.swingTarget, r.swingDmg, r.swingWep or 0
+						r.swingHitAt, r.swingTarget, r.swingDmg, r.swingWep = nil, nil, nil, nil
 						local pr = tid and not (players[tid] and players[tid].afk) and ents[tid] or nil
 						if pr and pr.copy and pr.made and pr.ptr and pr.ptr ~= 0 and not pr.deadDone
 							and mem.u8(pr.ptr + mem.E_AREA) == sArea and mem.pedInCar(pr.ptr) == 0 then
 							local px, py, pz = mem.pos(pr.ptr)
 							local hitR = reach + 0.55
 							if px and (px - sx)^2 + (py - sy)^2 < hitR * hitR and math.abs(pz - sz) < 2.0 then
-								sendHit(tid, r.id, 0, tdmg, 3)
+								sendHit(tid, r.id, twep, tdmg, 3)
+							end
+						end
+					end
+					-- Hold natural melee standoff during active windup so ped doesn't walk inside target copy!
+					if r.swingHitAt and r.swingTarget then
+						local pr = ents[r.swingTarget]
+						if pr and pr.ptr and pr.ptr ~= 0 then
+							local px, py = mem.pos(pr.ptr)
+							if px then
+								local dx, dy = sx - px, sy - py
+								local d2 = dx * dx + dy * dy
+								if d2 < minDist * minDist and d2 > 0.0001 then
+									local inv = minDist / math.sqrt(d2)
+									mem.setPos(r.ptr, px + dx * inv, py + dy * inv, sz)
+									mem.setVel(r.ptr, 0, 0, 0)
+									mem.syncRW(r.ptr)
+								end
 							end
 						end
 					end
 					-- Stage 1 (windup): start visible attack animation 260 ms BEFORE impact!
-					local cd = sp and ((sp == 1 or sp == 3) and 1350 or 1050) or 1050
+					local cd = sp and ((sp == 1 or sp == 3) and 1300 or 1000) or 1050
 					if not r.swingHitAt and (not r.specHitAt or now - r.specHitAt >= cd) then
+						local _, killVictim = isMeleeNpc and mem.killTask(r.ptr) or false, 0
 						for id, p in pairs(players) do
 							local pr = not (p and p.afk) and ents[id] or nil
 							if pr and pr.copy and pr.made and pr.ptr and pr.ptr ~= 0 and not pr.deadDone
-								and mem.u8(pr.ptr + mem.E_AREA) == sArea and mem.pedInCar(pr.ptr) == 0 then
+								and mem.u8(pr.ptr + mem.E_AREA) == sArea and mem.pedInCar(pr.ptr) == 0
+								and (not isMeleeNpc or killVictim == pr.ptr) then
 								local ps = pr.samples and pr.samples[#pr.samples]
-								if not (versusMode and ps and ps.infected) then
+								if not (versusMode and ps and ps.infected and (sp or isOrdZmb)) then
 									local px, py, pz = mem.pos(pr.ptr)
 									if px and (px - sx)^2 + (py - sy)^2 < reach * reach and math.abs(pz - sz) < 1.8 then
+										local dx, dy = sx - px, sy - py
+										local d2 = dx * dx + dy * dy
+										if d2 < minDist * minDist and d2 > 0.0001 then
+											local inv = minDist / math.sqrt(d2)
+											sx, sy = px + dx * inv, py + dy * inv
+											mem.setPos(r.ptr, sx, sy, sz)
+											mem.setVel(r.ptr, 0, 0, 0)
+											mem.syncRW(r.ptr)
+										end
 										r.specHitAt = now
 										local hdg = math.atan2(-(px - sx), py - sy)
 										mem.setHeadingMatrix(r.ptr, hdg)
@@ -4192,7 +4295,9 @@ local function watchSpecialAttacks(now)
 										r.hitSeq = (r.hitSeq or 0) + 1
 										proj.playMeleeSwing(r.ptr, r.handle, sp, r.hitSeq)
 										r.swingTarget = id
-										r.swingDmg = sp and ((sp == 1 and 24) or (sp == 3 and 20) or (sp == 4 and 24) or 16) or 10
+										r.swingWep = isMeleeNpc and meleeWep or 0
+										r.swingDmg = sp and ((sp == 1 and 15) or (sp == 3 and 12) or (sp == 4 and 15) or 10)
+											or (isMeleeNpc and (meleeWep > 0 and 6 or 4) or 4)
 										r.swingHitAt = now + 260
 										break
 									end
@@ -4202,7 +4307,7 @@ local function watchSpecialAttacks(now)
 					end
 				end
 			else
-				r.swingHitAt, r.swingTarget, r.swingDmg = nil, nil, nil
+				r.swingHitAt, r.swingTarget, r.swingDmg, r.swingWep = nil, nil, nil, nil
 			end
 		end
 	end

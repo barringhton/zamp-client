@@ -24,6 +24,7 @@ if (-not $SkipLauncher) {
     $csc = 'C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
     & $csc /nologo /target:winexe "/out:$game\zamp.exe" `
         /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Management.dll `
+        /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
         "$mp\launcher\ZampLauncher.cs" "$mp\launcher\GpuSelect.cs" "$mp\launcher\MapSwitch.cs" `
         "$mp\launcher\ScmPatch.cs" "$mp\launcher\BootStub.cs"
     if ($LASTEXITCODE -ne 0) { throw "Launcher build failed ($LASTEXITCODE)" }
