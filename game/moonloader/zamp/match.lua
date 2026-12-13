@@ -592,6 +592,13 @@ local function guestTick(now, kind, dead)
 		end
 	elseif kind == KIND_HOLD then
 		if holdWarped then pcall(stopBoundar) end
+		-- GMD_HLD stops the old timer only below 1 and then increments
+		-- HLD_WAVE itself. Let it finish before copying the next round.
+		if srv.phase == 0 and srv.round > 1 and mem.i32(base+HLD_PREP) <= 0
+			and mem.i32(base+HLD_TIMER) > 0 and mem.i32(base+HLD_WAVE) < srv.round then
+			mem.wi32(base+HLD_TIMER,0)
+			return
+		end
 		if srv.loc >= 0 and mem.i32(base + HLD_LOC) ~= srv.loc then
 			mem.wi32(base + HLD_LOC, srv.loc)
 		end

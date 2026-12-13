@@ -614,7 +614,8 @@ local function ping(now, pausedFlag)
 	local flags = 0
 	if pausedFlag or boot.menuOn() then flags = flags + 1 end
 	if lastActiveAt > 0 and now - lastActiveAt > AFK_IDLE_MS then flags = flags + 2 end
-	net:send(P.PING, P.writer(8):u32(math.floor(now) % 4294967296):u16(pingMs):u8(flags):string())
+	if W.live and not W.dead() and flags == 0 then flags = 4 + W.specialSlots() * 8 end
+	net:send(P.PING, P.writer(8):u32(math.floor(now) % 4294967296):u16(pingMs):u8(flags):u8(0x80):string())
 end
 
 function onWindowMessage(msg, wparam, lparam)

@@ -42,7 +42,9 @@ static void fmt_module(uintptr_t addr, char *out, size_t cap) {
     snprintf(out, cap, "0x%08X", (unsigned)addr);
 }
 
+static void zlog(const char *fmt, ...);
 static volatile LONG g_cleoGuardLogged = 0;
+static volatile LONG g_missingImpactSource = 0;
 
 static LONG CALLBACK zamp_veh(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
@@ -52,6 +54,21 @@ static LONG CALLBACK zamp_veh(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (g_guardTid == GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH; /* handled by a guard, logged there */
+    /* 81.9e Hold: an already queued damage event can lose its source.
+     * Only skip the final direction/impulse calculation, via the engine's
+     * own no-impulse branch. Require the original branch and epilogue. */
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ContextRecord &&
+        ep->ContextRecord->Eip == 0x4B4780 && ep->ContextRecord->Esi == 0 &&
+        ep->ExceptionRecord->NumberParameters >= 2 &&
+        ep->ExceptionRecord->ExceptionInformation[0] == 0 &&
+        ep->ExceptionRecord->ExceptionInformation[1] == 0x14 &&
+        !memcmp((void *)0x4B4777, "\x0F\x85\xA2\x00\x00\x00\x8B\x76\x14\x8B\x46\x14", 12) &&
+        !memcmp((void *)0x4B481F, "\x5F\x5E\x5D\x5B\x83\xC4\x34\xC2\x08\x00", 10)) {
+        if (InterlockedIncrement(&g_missingImpactSource) <= 4)
+            zlog("DAMAGE: missing event source, skipped directional impulse");
+        ep->ContextRecord->Eip = 0x4B481F;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     /* Guard verified CLEO.asi+0x22D28 stale-heap write during hold wave transitions
      * (33 C9 66 89 08 EB 28: mov word ptr [eax], cx; jmp +0x28). */
     if (code == 0xC0000005 && ep->ContextRecord && ep->ExceptionRecord->ExceptionInformation[0] == 1) {
@@ -231,6 +248,7 @@ typedef struct {
 typedef struct {
     char  rel[160];
     float x, y, z;
+    DWORD at;
 } Queued3D;
 
 static CRITICAL_SECTION g_cs;
@@ -248,8 +266,9 @@ static fn_BASS_Apply3D               f_Apply3D = NULL;
 static fn_BASS_ChannelIsActive       f_IsActive = NULL;
 static DWORD (__stdcall *f_GetLevel)(DWORD handle) = NULL;
 static fn_BASS_ChannelStop           f_ChanStop = NULL;
-#define MAX_REMOTE_AUDIO 24
+#define MAX_REMOTE_AUDIO 48
 static DWORD g_remoteAudio[MAX_REMOTE_AUDIO];
+static float g_remotePriority[MAX_REMOTE_AUDIO];
 static unsigned g_remoteAudioNext = 0;
 static fn_BASS_ChannelStop f_StreamFree = NULL;
 static volatile LONG g_dbgQueued = 0;
@@ -342,6 +361,7 @@ static void enqueue_tracked_locked(Tracked3D *t) {
         g_queue[g_qTail].x = t->x;
         g_queue[g_qTail].y = t->y;
         g_queue[g_qTail].z = t->z;
+        g_queue[g_qTail].at = now;
         g_qTail = next;
         t->lastEmit = now;
         InterlockedIncrement(&g_dbgQueued);
@@ -442,10 +462,12 @@ static int __cdecl l_audio3d_poll(lua_State *L) {
     Queued3D item;
     int got = 0;
     EnterCriticalSection(&g_cs);
-    if (g_qHead != g_qTail) {
+    while (g_qHead != g_qTail) {
         item = g_queue[g_qHead];
         g_qHead = (g_qHead + 1) % MAX_QUEUE;
+        if (GetTickCount() - item.at > 300) continue;
         got = 1;
+        break;
     }
     LeaveCriticalSection(&g_cs);
     if (!got) { f_pushnil(L); return 1; }
@@ -507,6 +529,27 @@ static int __cdecl l_audio3d_play(lua_State *L) {
         pan = 0.0f;
     }
     InterlockedIncrement(&g_dbgPlayed);
+    float priority = vol + (f_tonumber(L, 6) > 0 ? 1.0f : 0.0f);
+    unsigned slot = g_remoteAudioNext;
+    float lowest = 3.0f;
+    for (unsigned i = 0; i < MAX_REMOTE_AUDIO; ++i) {
+        unsigned candidate = (g_remoteAudioNext + i) % MAX_REMOTE_AUDIO;
+        DWORD old = g_remoteAudio[candidate];
+        if (!old || !f_IsActive || !f_IsActive(old)) {
+            slot = candidate;
+            lowest = 0;
+            break;
+        }
+        if (g_remotePriority[candidate] < lowest) {
+            lowest = g_remotePriority[candidate];
+            slot = candidate;
+        }
+    }
+    if (priority < lowest) {
+        InterlockedDecrement(&g_selfPlay);
+        f_pushboolean(L, 0);
+        return 1;
+    }
     DWORD ch = o_StreamCreateFile(FALSE, full, 0, 0, BASS_STREAM_AUTOFREE);
     if (ch != 0) {
         if (f_SetAttr) {
@@ -514,22 +557,11 @@ static int __cdecl l_audio3d_play(lua_State *L) {
             f_SetAttr(ch, BASS_ATTRIB_PAN, pan);
         }
         if (o_ChannelPlay(ch, TRUE)) {
-            unsigned slot = g_remoteAudioNext;
-            /* Reuse a finished stream before interrupting a longer sound. */
-            if (f_IsActive) {
-                for (unsigned i = 0; i < MAX_REMOTE_AUDIO; ++i) {
-                    unsigned candidate = (g_remoteAudioNext + i) % MAX_REMOTE_AUDIO;
-                    DWORD old = g_remoteAudio[candidate];
-                    if (!old || old == ch || !f_IsActive(old)) {
-                        slot = candidate;
-                        break;
-                    }
-                }
-            }
             DWORD old = g_remoteAudio[slot];
             if (old && old != ch && f_ChanStop && f_IsActive && f_IsActive(old))
                 f_ChanStop(old);
             g_remoteAudio[slot] = ch;
+            g_remotePriority[slot] = priority;
             g_remoteAudioNext = (slot + 1) % MAX_REMOTE_AUDIO;
             InterlockedIncrement(&g_dbgPlayedOk);
         } else {
@@ -554,8 +586,26 @@ static int __cdecl l_audio3d_init(lua_State *L) {
     return 1;
 }
 
+/* Camera-relative one-shots do not follow the listener across an arena
+ * change. Stop only our remote streams; CLEO owns the local mix. */
+static int __cdecl l_audio3d_reset(lua_State *L) {
+    if (!g_hooked) return 0;
+    EnterCriticalSection(&g_cs);
+    g_qHead = g_qTail;
+    for (int i = 0; i < MAX_TRACKED; ++i) {
+        g_tracked[i].pendingPlay = 0;
+        g_tracked[i].hasPos = 0;
+    }
+    LeaveCriticalSection(&g_cs);
+    for (int i = 0; i < MAX_REMOTE_AUDIO; ++i) {
+        DWORD ch = g_remoteAudio[i];
+        g_remoteAudio[i] = 0;
+        if (ch && f_IsActive && f_ChanStop && f_IsActive(ch)) f_ChanStop(ch);
+    }
+    return 0;
+}
+
 /* ======================== NATIVE FREEZE WATCHDOG + ERROR DIALOG HOOK ======================== */
-static void zlog(const char *fmt, ...);
 static volatile DWORD g_mainTid = 0;
 static volatile DWORD g_heartbeat = 0;
 static volatile LONG g_stopWatchdog = 0;
@@ -944,7 +994,8 @@ static int __cdecl l_audio3d_stats(lua_State *L) {
 }
 
 static int __cdecl audio3d_loader(lua_State *L) {
-    f_createtable(L, 0, 8);
+    f_createtable(L, 0, 9);
+    f_pushcclosure(L, l_audio3d_reset, 0);     f_setfield(L, -2, "reset");
     f_pushcclosure(L, l_audio3d_init, 0);      f_setfield(L, -2, "init");
     f_pushcclosure(L, l_audio3d_poll, 0);      f_setfield(L, -2, "poll");
     f_pushcclosure(L, l_audio3d_play, 0);      f_setfield(L, -2, "play");

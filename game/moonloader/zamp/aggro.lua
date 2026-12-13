@@ -115,7 +115,13 @@ function A.tick(now, players, ents, owned)
 		targets(players, ents, cands, candBias, nil)
 		for i = #infCands, 1, -1 do infCands[i] = nil end
 	end
-	if #cands == 0 and #infCands == 0 then return end
+	if #cands == 0 and #infCands == 0 then
+		local inherited = false
+		for _,r in pairs(ents) do
+			if r.mine and r.inherited then inherited = true; break end
+		end
+		if not inherited then return end
+	end
 	for k in pairs(inZombSys) do inZombSys[k] = nil end
 	local pp0 = mem.playerPed()
 	local myAlive0 = pp0 ~= 0 and mem.f32(pp0 + mem.P_HEALTH) > 0
@@ -220,12 +226,15 @@ function A.tick(now, players, ents, owned)
 				local any, victim = mem.killTask(r.ptr)
 				local curIsMe = victim == pp or (myCar ~= 0 and victim == myCar)
 				local curCand = not curIsMe and victim ~= 0 and candByTarget[victim] or nil
-				if any and (curIsMe or curCand) then
+				-- GTA may retain the chase task but null its target when the
+				-- previous owner respawns. Only inherited peds lack an SCM AI.
+				local orphan = r.inherited and not curIsMe and not curCand
+				if orphan or (any and (curIsMe or curCand)) then
 					local rArea = mem.u8(r.ptr + mem.E_AREA)
 					local curD = math.huge
 					if curIsMe then
 						if canTargetMe and myAlive and myArea == rArea then curD = dist2(r.ptr, pp) end
-					elseif mem.u8(curCand.ptr + mem.E_AREA) == rArea then
+					elseif curCand and mem.u8(curCand.ptr + mem.E_AREA) == rArea then
 						local eff = math.sqrt(dist2(r.ptr, curCand.ptr)) + (useBias[curCand] or 0)
 						curD = eff * eff
 					end
@@ -247,6 +256,7 @@ function A.tick(now, players, ents, owned)
 					end
 					if (best or bestIsMe) and now - (taskedAt[r.ptr] or -RETASK) >= RETASK then
 						taskedAt[r.ptr] = now
+						if orphan and any then pcall(clearCharTasksImmediately, r.handle) end
 						if bestIsMe then
 							if myCar == 0 then
 								pcall(taskKillCharOnFoot, r.handle, PLAYER_PED)
