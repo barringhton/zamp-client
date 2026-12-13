@@ -2,6 +2,7 @@
 -- the mode the launcher selected, then keep the shared clock and weather.
 
 local ffi = require 'ffi'
+local bit = require 'bit'
 local mem = require 'zamp.mem'
 local log = require('zamp.ui').log
 
@@ -286,17 +287,18 @@ local function endSpawnGuard(now)
 	log('защита после появления снята')
 end
 
--- Escape's GMD_SRV tests the spawners' probe object $54608 (scm+0x0B915C)
+-- 81.9e GMD_SRV at 0xBB6FF: 04EA 02 4C D5 tests DUMMY_OBJECT
 -- without checking that it exists. The spawners (ARMY_SP, SWAT_SP, ...)
 -- create it on their first pass, which used to come first while the menus
 -- and fades ran; with those skipped, GMD_SRV gets there on handle 0 and the
 -- game crashes. Created here the same way (029B 321, invisible, no
 -- collision), the spawners then reuse it.
-local ESCAPE, PROBE, PROBE_MODEL = 49196, 54608, 321
+local ESCAPE, PROBE, PROBE_MODEL = 49196, 0xD54C, 321
 
 local function escapeProbe()
 	local base = mem.scmBase()
 	if base == 0 or mem.i32(base + ESCAPE) ~= 1 then return end
+	if mem.u16(base + 0xBB6FF) ~= 0x04EA or mem.u16(base + 0xBB702) ~= PROBE then return end
 	local h = mem.i32(base + PROBE)
 	if h ~= 0 and call('doesObjectExist', h) then return end
 	local ped = mem.playerPed()
@@ -308,11 +310,10 @@ local function escapeProbe()
 		return
 	end
 	local obj = call('createObject', PROBE_MODEL, x, y, 40.0)
-	if not obj then return end
+	if not obj or not call('doesObjectExist', obj) then return end
 	call('setObjectVisible', obj, false)
 	call('setObjectCollision', obj, false)
 	mem.wi32(base + PROBE, obj)
-	log('зонд escape создан')
 end
 
 -- Survival has settled and its inventory thread runs: the counts are the
@@ -324,6 +325,17 @@ end
 function M.step(now)
 	pcall(bootGame, now)
 	pcall(escapeProbe)
+	-- A skipped spawn fade may leave the local ped hidden while its
+	-- independently rendered backpack is visible. Never reveal menu actors.
+	local base = mem.scmBase()
+	if base ~= 0 and mem.i32(base+ESCAPE)==1 and M.inWorld() and not M.loading(now) then
+		local p = mem.playerPed()
+		if p ~= 0 and bit.band(mem.u32(p+mem.E_FLAGS),0x80)==0
+			and mem.f32(p+mem.P_HEALTH)>0 and mem.pedInCar(p)==0
+			and call('isPlayerControlOn',PLAYER_HANDLE) and not call('getFadingStatus') then
+			call('setCharVisible',PLAYER_PED,true)
+		end
+	end
 	pcall(skipOffice)
 	pcall(releaseWorld, now)
 	pcall(startInventory, now)
@@ -375,7 +387,14 @@ end
 -- of the week.
 local hour, minute, weather, day, month, wday
 function M.setClock(w, h, m, d, mo, wd)
-	if w and w >= 0 and w <= 255 then weather = w end
+	if w and w >= 0 and w <= 255 then
+		-- United VC timecyc: 2/3 blow out highlights, 5 is a blue filter.
+		-- Keep old servers deterministic and leave the Stories profile alone.
+		if M.map == 'vc' then
+			if w == 2 or w == 6 then w = 1 elseif w == 3 then w = 0 elseif w >= 5 then w = 4 end
+		end
+		weather = w
+	end
 	if h then hour = h % 24 end
 	if m then minute = m % 60 end
 	if d and d >= 1 and d <= 31 and mo and mo >= 1 and mo <= 12 then

@@ -95,7 +95,7 @@ local infBias = {}
 local candByTarget = {}
 local inZombSys = {}
 
-function A.tick(now, players, ents)
+function A.tick(now, players, ents, owned)
 	if now < nextAt then return end
 	nextAt = now + PERIOD
 	if now >= pruneAt then
@@ -108,8 +108,13 @@ function A.tick(now, players, ents)
 	if base == 0 then return end
 	local versusMode = mem.i32(base + 49192) == 1 or mem.i32(base + 49188) == 1
 	-- Zombies / special infected only target non-infected (human) players & squads.
-	targets(players, ents, cands, candBias, versusMode and false or nil)
-	if versusMode then targets(players, ents, infCands, infBias, true) end
+	if versusMode then
+		targets(players, ents, cands, candBias, false)
+		targets(players, ents, infCands, infBias, true)
+	else
+		targets(players, ents, cands, candBias, nil)
+		for i = #infCands, 1, -1 do infCands[i] = nil end
+	end
 	if #cands == 0 and #infCands == 0 then return end
 	for k in pairs(inZombSys) do inZombSys[k] = nil end
 	local pp0 = mem.playerPed()
@@ -145,7 +150,12 @@ function A.tick(now, players, ents)
 						end
 					end
 				end
-				if best then
+				local hunter = zArr == 0x4588 and owned[zp]
+				if hunter then
+					hunter.prey = best
+					hunter.preyAt = now
+				end
+				if best and not (hunter and hunter.pin) then
 					if tArr and best.handle ~= cur then
 						mem.wi32(base + tArr + 4 * i, best.handle)
 						taskedAt[tKey] = nil

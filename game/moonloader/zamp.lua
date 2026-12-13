@@ -135,6 +135,7 @@ end
 -- (session.lua). When the server runs others, restart through the launcher.
 local relaunchAt
 local function checkMode(mode, map, auto, now)
+	boot.map = map
 	W.setMode(mode)
 	if not session.map then
 		session.map, session.auto = map, auto
@@ -903,7 +904,7 @@ function main()
 				if boot.inWorld() then
 					pcall(fixes.trimAudio)
 					pcall(ui.drawTags, W.players, W.ents, W.serverNow(), info.mode)
-					pcall(seat.frame)
+					pcall(seat.frame, info.map, windowFocused() and not ui.typing() and not boot.menuOn())
 					local ok, err = pcall(group.drawSquad, W.players)
 					if ok == false then ui.log('отряд: ' .. tostring(err)) end
 					pcall(inv.draw)

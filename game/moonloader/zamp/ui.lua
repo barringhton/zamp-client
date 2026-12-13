@@ -126,9 +126,24 @@ local function isWarnOrErr(text)
 	return true
 end
 
+local recentWarnings = {}
 function U.log(text)
 	text = tostring(text)
 	if not isWarnOrErr(text) then return end
+	if not text:find('^===') and not text:find('^игра закрывается:') then
+		local key = text:gsub('0x%x+', '<address>'):sub(1,160)
+		local now = os.time()
+		local last = recentWarnings[key]
+		if last and now-last.at < 60 then
+			last.count = last.count+1
+			return
+		end
+		if last and last.count>0 then text = text..' (suppressed: '..last.count..')' end
+		for k,v in pairs(recentWarnings) do
+			if now-v.at >= 120 then recentWarnings[k]=nil end
+		end
+		recentWarnings[key] = {at=now,count=0}
+	end
 	print(to1251(text))
 	local df = openDbg()
 	if df then

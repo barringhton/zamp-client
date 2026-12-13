@@ -246,10 +246,12 @@ static fn_BASS_ChannelSet3DAttributes f_Set3DAttr = NULL;
 static fn_BASS_ChannelSetAttribute   f_SetAttr = NULL;
 static fn_BASS_Apply3D               f_Apply3D = NULL;
 static fn_BASS_ChannelIsActive       f_IsActive = NULL;
+static DWORD (__stdcall *f_GetLevel)(DWORD handle) = NULL;
 static fn_BASS_ChannelStop           f_ChanStop = NULL;
 #define MAX_REMOTE_AUDIO 24
 static DWORD g_remoteAudio[MAX_REMOTE_AUDIO];
-static int   g_remoteAudioNext = 0;
+static unsigned g_remoteAudioNext = 0;
+static fn_BASS_ChannelStop f_StreamFree = NULL;
 static volatile LONG g_dbgQueued = 0;
 static volatile LONG g_dbgPlayed = 0;
 static volatile LONG g_dbgPlayedOk = 0;
@@ -406,7 +408,9 @@ static void init_audio3d_hooks(void) {
     f_SetAttr          = (fn_BASS_ChannelSetAttribute)GetProcAddress(hBass, "BASS_ChannelSetAttribute");
     f_Apply3D          = (fn_BASS_Apply3D)GetProcAddress(hBass, "BASS_Apply3D");
     f_IsActive         = (fn_BASS_ChannelIsActive)GetProcAddress(hBass, "BASS_ChannelIsActive");
+    f_GetLevel         = (void*)GetProcAddress(hBass, "BASS_ChannelGetLevel");
     f_ChanStop         = (fn_BASS_ChannelStop)GetProcAddress(hBass, "BASS_ChannelStop");
+    f_StreamFree       = (fn_BASS_ChannelStop)GetProcAddress(hBass, "BASS_StreamFree");
 
     fn_MH_Initialize initMH = (fn_MH_Initialize)GetProcAddress(hMH, "MH_Initialize");
     fn_MH_CreateHook createMH = (fn_MH_CreateHook)GetProcAddress(hMH, "MH_CreateHook");
@@ -502,12 +506,6 @@ static int __cdecl l_audio3d_play(lua_State *L) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         pan = 0.0f;
     }
-    if (f_IsActive && f_ChanStop) {
-        int slot = g_remoteAudioNext % MAX_REMOTE_AUDIO;
-        if (g_remoteAudio[slot] && f_IsActive(g_remoteAudio[slot]) != 0) {
-            f_ChanStop(g_remoteAudio[slot]);
-        }
-    }
     InterlockedIncrement(&g_dbgPlayed);
     DWORD ch = o_StreamCreateFile(FALSE, full, 0, 0, BASS_STREAM_AUTOFREE);
     if (ch != 0) {
@@ -515,9 +513,29 @@ static int __cdecl l_audio3d_play(lua_State *L) {
             f_SetAttr(ch, BASS_ATTRIB_VOL, vol);
             f_SetAttr(ch, BASS_ATTRIB_PAN, pan);
         }
-        o_ChannelPlay(ch, TRUE);
-        g_remoteAudio[(g_remoteAudioNext++) % MAX_REMOTE_AUDIO] = ch;
-        InterlockedIncrement(&g_dbgPlayedOk);
+        if (o_ChannelPlay(ch, TRUE)) {
+            unsigned slot = g_remoteAudioNext;
+            /* Reuse a finished stream before interrupting a longer sound. */
+            if (f_IsActive) {
+                for (unsigned i = 0; i < MAX_REMOTE_AUDIO; ++i) {
+                    unsigned candidate = (g_remoteAudioNext + i) % MAX_REMOTE_AUDIO;
+                    DWORD old = g_remoteAudio[candidate];
+                    if (!old || old == ch || !f_IsActive(old)) {
+                        slot = candidate;
+                        break;
+                    }
+                }
+            }
+            DWORD old = g_remoteAudio[slot];
+            if (old && old != ch && f_ChanStop && f_IsActive && f_IsActive(old))
+                f_ChanStop(old);
+            g_remoteAudio[slot] = ch;
+            g_remoteAudioNext = (slot + 1) % MAX_REMOTE_AUDIO;
+            InterlockedIncrement(&g_dbgPlayedOk);
+        } else {
+            if (f_StreamFree) f_StreamFree(ch);
+            ch = 0;
+        }
     }
     InterlockedDecrement(&g_selfPlay);
     f_pushboolean(L, ch != 0);
@@ -906,10 +924,23 @@ static int __cdecl l_heartbeat(lua_State *L) {
 }
 
 static int __cdecl l_audio3d_stats(lua_State *L) {
+    /* Only sample the remote mixer channels on a diagnostic request. */
+    DWORD peak = 0;
+    if (f_GetLevel && f_IsActive) {
+        for (int i = 0; i < MAX_REMOTE_AUDIO; ++i) {
+            DWORD ch = g_remoteAudio[i];
+            if (!ch || f_IsActive(ch) != 1) continue;
+            DWORD levels = f_GetLevel(ch);
+            if (levels == (DWORD)-1) continue;
+            if (LOWORD(levels) > peak) peak = LOWORD(levels);
+            if (HIWORD(levels) > peak) peak = HIWORD(levels);
+        }
+    }
     f_pushnumber(L, (double)g_dbgQueued);
     f_pushnumber(L, (double)g_dbgPlayed);
     f_pushnumber(L, (double)g_dbgPlayedOk);
-    return 3;
+    f_pushnumber(L, (double)peak);
+    return 4;
 }
 
 static int __cdecl audio3d_loader(lua_State *L) {
@@ -1073,7 +1104,9 @@ static void *__cdecl hk_ClumpAddAtomic(void *clump, void *atomic) {
     if (!clump || !atomic) {
         if (g_animLogged < 24) {
             InterlockedIncrement(&g_animLogged);
-            zlog("RW-GUARD: RpClumpAddAtomic(clump=%p, atomic=%p) skipped", clump, atomic);
+            static LONG reported;
+            if (InterlockedExchange(&reported, 1) == 0)
+                zlog("RW-GUARD: RpClumpAddAtomic(clump=%p, atomic=%p) skipped; further repeats muted", clump, atomic);
         }
         return clump;
     }

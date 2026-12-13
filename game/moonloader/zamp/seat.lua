@@ -13,6 +13,7 @@
 local ffi = require 'ffi'
 local mem = require 'zamp.mem'
 local i18n = require 'zamp.i18n'
+local weapons = require 'zamp.weapons'
 
 local M = {}
 
@@ -162,11 +163,35 @@ local function toggleDriveBy(pp, car, say)
 	M.startDriveBy(PLAYER_PED, pp, car, x - math.sin(h) * 30, y + math.cos(h) * 30, z, 100)
 end
 
+local fire = ffi.cast('bool (__thiscall*)(uintptr_t, uintptr_t, float*, float*, uintptr_t, float*, float*)',0x742300)
+local bone = ffi.cast('void (__thiscall*)(uintptr_t, float*, int, bool)',0x5E4280)
+local hand, muzzle, target = ffi.new('float[3]'), ffi.new('float[3]'), ffi.new('float[3]')
+
+-- The United/Stories animation task aims but never calls CWeapon::Fire. Keep GTA's
+-- weapon state, clip, cooldown and the normal watchShots network path.
+local function passengerInput(pp, map, enabled)
+	if isKeyDown(2) then mem.w16(0xB73458 + 4*2,0) end
+	if map ~= 'vc' and map ~= 'iii' and map ~= 'lcs' and map ~= 'vcs' then return end
+	local pressed = isKeyDown(1)
+	if not pressed then return end
+	-- Leave Circle pressed: clearing it mid-shot cancels the lean task.
+	if not enabled or mem.u16(0xB73566) ~= 0 or mem.u32(pp+mem.E_CLUMP)==0 then return end
+	local w,ammo,state,nextShot = mem.activeWeapon(pp)
+	if state ~= 0 or ammo <= 0 or not weapons.bullets(w) or not USABLE[mem.u8(pp+mem.P_SLOT)] then return end
+	if mem.u32(0xB7CB84) < nextShot then return end
+	bone(pp,hand,25,true)
+	local x,y,z = mem.pos(pp)
+	if not x or (x-hand[0])^2+(y-hand[1])^2+(z-hand[2])^2 > 4 then return end
+	target[0],target[1],target[2] = M.aimPoint(hand[0],hand[1],hand[2],weapons.range(w))
+	ffi.copy(muzzle,hand,ffi.sizeof(hand))
+	fire(pp+mem.P_WEAPONS+mem.u8(pp+mem.P_SLOT)*mem.WEAPON_SIZE,pp,hand,muzzle,0,target,nil)
+end
+
 -- Every frame while the player leans out or walks to enter a car as passenger.
 -- The drive-by task shows up a frame after 0713. With no target entity it fires
 -- at its point whatever the camera does; a zero point makes the engine aim the
 -- player's shots by camera.
-function M.frame()
+function M.frame(map, enabled)
 	local pp = mem.playerPed()
 	if pp == 0 then
 		enteringCar = nil
@@ -233,6 +258,10 @@ function M.frame()
 	mem.w32(t + T_ENTITY, 0)
 	M.aimDriveBy(t, 0, 0, 0)
 	if M.camMode() ~= M.CAM_AIM_FROM_CAR then return end
+	-- In camera 55 GTA treats both L1 (RMB) and Circle (LMB) as fire.
+	-- Suppress only the redundant mouse binding, not on-foot aim.
+	local seat = mem.seatOf(inCar,pp)
+	if seat > 0 and seat < 255 then passengerInput(pp,map,enabled) end
 	local w, h = getScreenResolution()
 	local x, y = math.floor(w * mem.f32(CHAIR_X)), math.floor(h * mem.f32(CHAIR_Y))
 	local len, gap, th = math.floor(h / 90), math.floor(h / 180), math.max(2, math.floor(h / 450))

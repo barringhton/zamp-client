@@ -32,7 +32,7 @@ namespace Zamp
 
 	public class Launcher : Form
 	{
-		const string CLIENT_VERSION = "v1.0.1";
+		const string CLIENT_VERSION = "v1.0.2";
 		const string GITHUB_REPO = "barringhton/zamp-client";
 		readonly ListBox list = new ListBox();
 		readonly TextBox nick = new TextBox();

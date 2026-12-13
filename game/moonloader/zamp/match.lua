@@ -626,8 +626,10 @@ local function guestTick(now, kind, dead)
 		-- and never let it reach 0 on its own (prevents rogue local 30 s wave-end
 		-- teleports while the host is still fighting the current wave).
 		local cur = mem.i32(base + WAVE_TIMER)
-		local want = expected > 3000 and expected or 3000
-		if cur <= 2000 or math.abs(cur - want) > 400 then
+		-- WAVES advances at zero. Keep the guest inside the last displayed
+		-- second until the host advances, with room for multiple 200 ms ticks.
+		local want = math.max(900, expected)
+		if cur < 700 or math.abs(cur - want) > 400 then
 			mem.wi32(base + WAVE_TIMER, want)
 		end
 	elseif kind == KIND_WAR then
