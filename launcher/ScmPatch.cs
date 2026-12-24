@@ -34,6 +34,11 @@ namespace Zamp
 			return command;
 		}
 
+		static byte[] CreateThread(int ip) {
+			// 004F with a label and the end-of-arguments marker.
+			return new byte[]{0x4f,0,1,(byte)ip,(byte)(ip>>8),(byte)(ip>>16),(byte)(ip>>24),0};
+		}
+
 		// Replace a complete native command or a straight-line block.
 		// Jump past all its arguments, even if the remaining length is odd.
 		static Patch Redirect(int at, byte[] orig, int routine) {
@@ -58,12 +63,14 @@ namespace Zamp
 
 		static readonly Patch[] Patches = {
 			// First start and new rounds both wait for the account before
-			// starting any scene. The original slot for RND_CAM is now empty.
+			// starting any scene.
 			new Patch(0x1137f,new byte[]{0xf0,10,14,14,115,97,118,101,115,47,90},Jump(NativeScript.ZMP_FIRST)),
 			new Patch(0x426b8,new byte[]{4,0,2,0xd4,0xc9,4,1},Jump(NativeScript.ZMP_ROUND)),
 			// The login handoff initializes this row before the map script.
 			new Patch(0x4274f,new byte[]{4,0,2,0x1c,0xca,4,0},Jump(0x42756)),
-			new Patch(0x42779,new byte[]{0x4f,0,1,0xde,0x0b,0x31,0,0},new byte[8]),
+			// RND_CAM also started ZOM_CRE. Keep that responsibility once
+			// per game, without the menu camera or its background traffic.
+			new Patch(0x42779,CreateThread(0x310bde),CreateThread(NativeScript.ZMP_ZOMBIES)),
 			new Patch(0x97532,new byte[]{0xd6,0,4,0,0x38,0,2,0x10,0xc3,4,1},Jump(0x97720)),
 			new Patch(0x4604b,Call(0x6a918),Call(NativeScript.ZMP_WAR_CHOOSE)),
 			// The server runs the original four-survivor mutation. Use the

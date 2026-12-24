@@ -61,6 +61,7 @@ jump @ZMP_BODY
 jump @ZMP_DISTRICT
 jump @ZMP_SIDE
 jump @ZMP_MODEL_NAME
+jump @ZMP_ZOMBIES
 
 // Suppress the single-player title while the account prompt is up.
 // A new game started by GTA skips the first-start branch.
@@ -72,6 +73,17 @@ jump @STRAIGHT_INTO_GAMEMODE_SELECT_DEV_JUMP_SKIP
 gosub @ZMP_ACCOUNT
 GAMEMODE_AUTOSELECT = 0
 jump @ZMP_MODE_NUMBER
+
+// In 81.9e the menu camera starts the ordinary infected for the entire
+// game. Reuse its one thread slot and let ZA control the wave gates,
+// population changes, special infected and AI after mode selection.
+:ZMP_ZOMBIES
+repeat
+wait 0
+until $GAMEMODE_SELECTED == 1
+$ZOMBIES_COUNT = 20
+$ZOMBIES_CREATE_NUMBER = 19
+jump @ZOM_CRE
 
 // Use the original showroom, skin sets, camera, outfit and NPC editor.
 // Cancel takes the normal random-survivor path. No second name prompt
