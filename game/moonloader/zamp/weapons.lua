@@ -258,9 +258,12 @@ end
 -- Safely give ANY stock or custom Zombie Andreas weapon (1..255) to the local player,
 -- preloading its model & IFP animation block first so it never crashes.
 function M.giveLocal(w, ammo)
+	return M.giveTo(PLAYER_PED, mem.playerPed(), w, ammo)
+end
+
+function M.giveTo(handle, pp, w, ammo)
 	w = math.floor(tonumber(w) or 0)
 	if w <= 0 or w > 255 then return false end
-	local pp = mem.playerPed()
 	if pp == 0 then return false end
 	local model, slot = M.model(w), M.slot(w)
 	if model <= 0 or slot < 0 then return false end
@@ -279,7 +282,7 @@ function M.giveLocal(w, ammo)
 		ammo = (ft == 0 or ft == 4 or ft == 5) and 1 or ((ft == 2 or slot == 7 or slot == 8) and 30 or 500)
 	end
 	ammo = math.max(1, math.min(99999, math.floor(ammo)))
-	call('giveWeaponToChar', PLAYER_PED, w, ammo)
+	call('giveWeaponToChar', handle, w, ammo)
 	-- Verify slot got populated (custom FLA weapons > 46 may need direct slot write fallback)
 	local b = pp + mem.P_WEAPONS + slot * mem.WEAPON_SIZE
 	if mem.i32(b) ~= w then
@@ -292,13 +295,78 @@ function M.giveLocal(w, ammo)
 			mem.addWeaponModel(pp, model)
 		end
 	else
-		call('setCurrentCharWeapon', PLAYER_PED, w)
+		call('setCurrentCharWeapon', handle, w)
 	end
 	return true
 end
 
 -- Parse data\gtasa_weapon_config.dat + live CWeaponInfo into categorized weapon list
 -- for the interactive /guns admin menu (includes all stock + custom ZA weapons).
+-- Read the same GXT labels as MAX_AMM, so pack-specific translations
+-- and weapon names come from this installation. Unknown extra weapons
+-- keep their config names. The numeric id disambiguates similar variants.
+local labels = {}
+local function series(from,to,prefix,first)
+	for id=from,to do labels[id]=prefix..(first+id-from) end
+end
+series(16,18,'INV',178); series(22,31,'INV',162); series(33,38,'INV',172)
+series(70,75,'INV',190); series(76,79,'INV',204); series(81,91,'GAME',406)
+series(93,105,'GAME',475); series(111,120,'GAME',368); series(132,150,'GAME',378)
+labels[32],labels[39],labels[80],labels[109]='INV181','INV182','INV212','GAME968'
+for _,id in ipairs({165,195}) do
+	local codes={488,383,387,388,389,390,369,384,385,386,392,393,378,379,380,394,395,396,381}
+	for j,c in ipairs(codes) do labels[id+j-1]='GAME'..c end
+end
+labels[195],labels[197],labels[200]='GAME414','GAME412','GAME489'
+-- The mod supplies GXT labels for firearms but not for improvised
+-- weapons and tools. Keep subtype aliases outside the native inventory.
+local handNames={
+	BRASS='Кастет',BRASSKNUCKLE='Кастет',GOLF='Клюшка для гольфа',GOLFCLUB='Клюшка для гольфа',
+	NIGHT='Дубинка',NIGHTSTICK='Дубинка',KNFE='Нож',KNIFE='Нож',BAT='Бита',BASEBALLBAT='Бита',
+	SHOVEL='Лопата',POOLCUE='Бильярдный кий',KATANA='Катана',KATAN='Катана',
+	CHAINSAW='Бензопила',SAW='Бензопила',FLOWERS='Цветы',CANE='Трость',GUITAR='Гитара',
+	MACH='Мачете',MACHETE='Мачете',CLEAVER='Тесак',HANDAXE='Топор',CHISEL='Зубило',
+	HOCKEY='Хоккейная клюшка',BUTTERFLY='Нож-бабочка',HOOK='Крюк',HAMMER='Молоток',
+	SCREW='Отвертка',SCYTHE='Коса',MECHWRENCH='Гаечный ключ',SCLAW='Коготь',
+	ARMATURA='Арматура',BUTILKA='Бутылка',STOYAK='Труба',MCLAWS='Когти',PKREST='Крест',
+	HUNTCL='Когти охотника',STICK='Палка',TABOURET='Табурет',PICKAXE='Кирка',
+	SPRAYCAN='Баллончик',EXTINGUISHER='Огнетушитель',CAMERA='Фотоаппарат',
+	NIGHTVISION='Ночное видение',INFRARED='Тепловизор',PARACHUTE='Парашют',BINOCULARS='Бинокль',
+	DILDO1='Фаллоимитатор 1',DILDO2='Фаллоимитатор 2',VIBE1='Вибратор 1',VIBE2='Вибратор 2',
+}
+local function handLabel(name)
+	if handNames[name] then return handNames[name] end
+	for _,prefix in ipairs({'3','VC','LC','VS'}) do
+		if name:sub(1,#prefix)==prefix then
+			local title=handNames[name:sub(#prefix+1)]
+			if title then return (prefix=='3' and 'III' or prefix)..' '..title end
+		end
+	end
+end
+local aliases={
+	ARMATURA='Rebar',BUTILKA='Bottle',STOYAK='Pipe',MCLAWS='Claws',PKREST='Cross',
+	HUNTCL='Hunter Claws',STICK='Stick',TABOURET='Stool',PICKAXE='Pickaxe',BINOCULARS='Binoculars',
+	SCLAW='Claw',KNIFE='Knife',KATANA='Katana',SHOVEL='Shovel',CHAINSAW='Chainsaw',SCYTHE='Scythe',
+	EXTINGUISHER='Extinguisher',CAMERA='Camera',INFRARED='Thermal Goggles',PARACHUTE='Parachute',
+	BRASSKNUCKLE='Brass Knuckles',GOLFCLUB='Golf Club',NIGHTSTICK='Nightstick',
+	BASEBALLBAT='Baseball Bat',POOLCUE='Pool Cue',SPRAYCAN='Spray Can',
+	NIGHTVISION='Night Vision',MECHWRENCH='Wrench',TECHNOBLADE='Techno Blade',
+	KVECTOR='KRISS Vector',HKG3='HK G3',SAIGA12='Saiga-12',PISTOL_SILENCED='Silenced 9mm',
+}
+local function weaponLabel(id,name)
+	local key=labels[id]
+	local label=key and call('getGxtText',key)
+	if type(label)=='string' and #label>0 and #label<=20 and label~=key and label~='NOT FOUND'
+		and not label:find('[%c~]') then return label end
+	return aliases[name] or name:gsub('_',' '):gsub('^3(%u)','III %1'):gsub('^(VC)(%u)','%1 %2')
+		:gsub('^(LC)(%u)','%1 %2'):gsub('^(VS)(%u)','%1 %2')
+end
+
+-- ZA gives some heavy weapons the rifle or utility slot. Categorise
+-- the presentation separately so equipping keeps the original slot.
+local categoryByName={MINIGUN=7,M60=7,M249=7,M79=7,MGL=7,MOLOTOV=8,
+	VCMA60=7,VCMINGN=7,LCMA60=7,LCMINGN=7,VSMA249=7,VSMINGN=7,
+	VCMOL=8,LCMOL=8,VSMOL=8,['3MOLOTV']=8}
 local catalogCache
 function M.catalog()
 	if catalogCache then return catalogCache end
@@ -308,8 +376,10 @@ function M.catalog()
 		{key = 'wcat_shot', items = {}},    -- 3: Shotguns (slot 3)
 		{key = 'wcat_smg', items = {}},     -- 4: SMGs (slot 4)
 		{key = 'wcat_rifle', items = {}},   -- 5: Rifles (slot 5)
-		{key = 'wcat_heavy', items = {}},   -- 6: Snipers & Heavy (slot 6, 7)
-		{key = 'wcat_misc', items = {}},    -- 7: Explosives & Gear (slot 8..12)
+		{key = 'wcat_sniper', items = {}},
+		{key = 'wcat_heavy', items = {}},
+		{key = 'wcat_explosive', items = {}},
+		{key = 'wcat_misc', items = {}},
 	}
 	local path = (type(getGameDirectory) == 'function' and (getGameDirectory() .. '\\') or '') .. 'data\\gtasa_weapon_config.dat'
 	local f = io.open(path, 'rb')
@@ -320,25 +390,22 @@ function M.catalog()
 			if idStr and name then
 				local id = tonumber(idStr)
 				if id and id >= 1 and id <= 255 and not seen[id] and id ~= 19 and id ~= 20 and id ~= 21 and id ~= 40 then
-					local mdl, slot, ft = M.model(id), M.slot(id), M.fireType(id)
+					local mdl, slot = M.model(id), M.slot(id)
 					if mdl > 0 and slot >= 0 then
 						seen[id] = true
-						local ci = (slot <= 1) and 1
-							or (slot == 2) and 2
-							or (slot == 3) and 3
-							or (slot == 4) and 4
-							or (slot == 5) and 5
-							or (slot == 6 or slot == 7) and 6
-							or 7
-						local defAmmo = (ft == 0 or slot <= 1 or slot >= 9) and 1
-							or ((ft == 2 or slot == 7 or slot == 8) and 30 or 500)
-						cats[ci].items[#cats[ci].items + 1] = {id = id, name = name, ammo = defAmmo}
+						local ci = categoryByName[name] or math.max(1, math.min(9, slot))
+						-- Column F is the native pickup quantity. Giving 500 to
+						-- every gun caused MAX_AMM to dump surplus on the street.
+						local pickup = tonumber(line:match('^%s*%d+%s+[%w_]+%s+%-?%d+%s+%d+%s+%d+%s+(%d+)'))
+						local defAmmo = slot<=1 and 1 or math.min(9999, math.max(1,pickup or 1))
+						cats[ci].items[#cats[ci].items + 1] = {id=id, name=weaponLabel(id,name), ru=handLabel(name), ammo=defAmmo}
 					end
 				end
 			end
 		end
 		f:close()
 	end
+	for i=#cats,1,-1 do if #cats[i].items==0 then table.remove(cats,i) end end
 	catalogCache = cats
 	return cats
 end

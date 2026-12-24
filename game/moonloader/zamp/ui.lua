@@ -43,7 +43,7 @@ local logRect = nil   -- {x, y, w, h, lh, firstIdx, lastIdx}
 local history, hpos = {}, 0
 local scroll = 0
 local MAX_LINES = 200
-local VISIBLE_CLOSED = 10
+local VISIBLE_CLOSED = 7
 local VISIBLE_OPEN = 15
 local WM_MOUSEWHEEL = 0x020A
 local WM_MOUSEMOVE = 0x0200
@@ -168,10 +168,11 @@ end
 local function chatLayout()
 	local sw, sh = call('getScreenResolution')
 	sw, sh = sw or 1280, sh or 720
-	local lh = sh >= 900 and 20 or (sh >= 650 and 18 or 15)
-	local cx = 18
-	local cy = math.max(54, math.floor(sh * 0.068))
-	local cw = math.min(680, math.max(380, math.floor(sw * 0.42)))
+	local lh = math.max(16,math.floor(sh/45))
+	local cx = math.max(16,math.floor(sw*0.018))
+	-- Leave GTA's top-left help box unobstructed, including during F6.
+	local cy = math.max(40,math.floor(sh*(U.helpVisible and 0.275 or 0.072)))
+	local cw = math.min(sw-2*cx,math.max(336,math.floor(sw*0.378)))
 	return sw, sh, cx, cy, cw, lh
 end
 
@@ -186,7 +187,7 @@ local function clampScroll()
 end
 
 local function pushLine1251(s1251, col)
-	lines[#lines + 1] = {s1251, col}
+	lines[#lines + 1] = {s1251, col, os.clock()}
 	if #lines > MAX_LINES then
 		table.remove(lines, 1)
 	elseif scroll > 0 then
@@ -683,7 +684,7 @@ function U.onWindowMessage(msg, wparam, lparam, wm, vk, allowOpen)
 			out = buf
 			buf, caret, selAnchor = '', 0, nil
 			U.close()
-			if out ~= '' then
+			if out ~= '' and not out:lower():match('^%s*/rcon%s+login') then
 				table.insert(history, 1, out)
 				if #history > 30 then history[#history] = nil end
 			end
@@ -722,17 +723,12 @@ local function fonts()
 	if not U.ready or type(renderCreateFont) ~= 'function' then return false end
 	local _, sh = call('getScreenResolution')
 	sh = sh or 720
-	local bucket = sh >= 900 and 1080 or (sh >= 650 and 720 or 480)
+	local bucket = math.max(8,math.floor(sh/81))
 	if font and fontScaleH == bucket then return true end
-	if font then pcall(renderReleaseFont, font); font = nil end
-	if small then pcall(renderReleaseFont, small); small = nil end
-	local mainSz = bucket == 1080 and 11 or (bucket == 720 and 10 or 8)
-	local smSz = bucket == 1080 and 9 or (bucket == 720 and 8 or 7)
-	-- Segoe UI with BOLD | BORDER (flag 5): clean, modern spacing for Cyrillic & Latin
-	local ok, f = pcall(renderCreateFont, 'Segoe UI', mainSz, 5)
-	if ok then font = f end
-	ok, f = pcall(renderCreateFont, 'Segoe UI', smSz, 5)
-	if ok then small = f end
+	if font then pcall(renderReleaseFont,font) end
+	if small then pcall(renderReleaseFont,small) end
+	font=call('renderCreateFont','Arial',bucket,5)
+	small=call('renderCreateFont','Arial',math.max(7,math.floor(bucket*0.82)),5)
 	fontScaleH = bucket
 	return font ~= nil
 end
@@ -742,17 +738,13 @@ local function shadow(f, text, x, y, color)
 	call('renderFontDrawText', f, text, x, y, color)
 end
 
-local function drawBorderBox(x, y, w, h, bg, border)
-	call('renderDrawBox', x, y, w, h, bg)
-	if border then
-		call('renderDrawBox', x, y, w, 1, border)
-		call('renderDrawBox', x, y + h - 1, w, 1, border)
-		call('renderDrawBox', x, y, 1, h, border)
-		call('renderDrawBox', x + w - 1, y, 1, h, border)
-	end
+function U.panelOpen()
+	local b=mem.scmBase()
+	return b~=0 and (mem.i32(b+0xd154)==1 or mem.i32(b+0xe354)==1)
 end
 
 function U.drawChat()
+	if not typing and U.panelOpen() then return end
 	if not fonts() then return end
 	local _, _, cx, cy, cw, lh = chatLayout()
 	local vis = typing and VISIBLE_OPEN or VISIBLE_CLOSED
@@ -761,11 +753,12 @@ function U.drawChat()
 	local lastIdx = math.max(0, total - scroll)
 	local firstIdx = math.max(1, lastIdx - vis + 1)
 	local padY = 6
-	local boxH = vis * lh + padY * 2
+	local drawn = math.min(vis,math.max(1,lastIdx-firstIdx+1))
+	local boxH = drawn * lh + padY * 2
 
 	if typing then
-		drawBorderBox(cx - 6, cy - padY, cw, boxH, 0xB80A0D12, 0x60788CA0)
-		logRect = {x = cx - 6, y = cy, w = cw - 12, h = vis * lh, lh = lh, firstIdx = firstIdx, lastIdx = lastIdx}
+		call('renderDrawBox',cx-6,cy-padY,cw,boxH,0xBB000000)
+		logRect = {x = cx - 6, y = cy, w = cw - 12, h = drawn * lh, lh = lh, firstIdx = firstIdx, lastIdx = lastIdx}
 		if total > vis then
 			local trackX = cx - 6 + cw - 9
 			local trackY = cy - padY + 4
@@ -775,32 +768,48 @@ function U.drawChat()
 			local ms = total - vis
 			local frac = ms > 0 and (1 - scroll / ms) or 1
 			local thumbY = trackY + math.floor((trackH - thumbH) * frac)
-			call('renderDrawBox', trackX, thumbY, 5, thumbH, 0xCC70B8FF)
+			call('renderDrawBox', trackX, thumbY, 5, thumbH, 0xFFCEAD74)
 		end
 	else
 		logRect = nil
 		inputRect = nil
 	end
 
-	local y = cy
-	for i = firstIdx, lastIdx do
-		local l = lines[i]
-		if l then shadow(font, l[1], cx + 2, y, l[2]) end
-		y = y + lh
+	local now=os.clock()
+	local y=cy
+	U.chatBottom=0
+	for i=firstIdx,lastIdx do
+		local l=lines[i]
+		local age=now-l[3]
+		-- Let the game breathe between messages. F6 always opens the full history.
+		if typing or U.pinned or age<13 then
+			if typing or U.pinned or age<12 then
+				shadow(font,l[1],cx+2,y,l[2])
+			else
+				local alpha=math.floor(255*(13-age))
+				call('renderFontDrawText',font,l[1],cx+2,y,alpha*0x1000000+l[2]%0x1000000)
+			end
+			y=y+lh
+			U.chatBottom=y
+		end
 	end
 
 	if typing then
 		local iy = cy - padY + boxH + 4
 		local ih = lh + 10
-		drawBorderBox(cx - 6, iy, cw, ih, 0xD8080B10, 0xAA70B8FF)
+		call('renderDrawBox',cx-6,iy,cw,ih,0xDC000000)
 
-		local prefix = to1251(layoutTag() .. '> ')
+		local prefix = to1251(layoutTag() .. ' ')
 		local prefixW = textWidth1251(prefix)
 		local textX = cx + 2 + prefixW
 		local maxTextW = cw - prefixW - 18
 
 		clampCaret()
 		local ch = u8split(buf)
+		local prefixLogin = buf:lower():match('^(%s*/rcon%s+login%s+)')
+		if prefixLogin then
+			for i=#prefixLogin+1,#ch do ch[i]='*' end
+		end
 		local viewStart = 0
 		-- Scroll input horizontally so the caret is always visible inside maxTextW
 		while viewStart < caret and textWidth1251(to1251(u8sub(ch, viewStart + 1, caret))) > maxTextW do
@@ -813,7 +822,7 @@ function U.drawChat()
 		inputRect = {x = cx - 6, y = iy, w = cw, h = ih, tx = textX, prefixW = prefixW, viewStart = viewStart}
 
 		-- Draw prompt prefix
-		call('renderFontDrawText', font, prefix, cx + 2, iy + 5, 0xFF90C0FF)
+		call('renderFontDrawText', font, prefix, cx + 2, iy + 5, 0xFFF2C679)
 
 		-- Draw selection highlight behind selected characters
 		local sa, sb = selRange()
@@ -823,14 +832,14 @@ function U.drawChat()
 			if vb > va then
 				local sx1 = textX + textWidth1251(to1251(u8sub(ch, viewStart + 1, va)))
 				local sx2 = textX + textWidth1251(to1251(u8sub(ch, viewStart + 1, vb)))
-				call('renderDrawBox', sx1, iy + 4, math.max(2, sx2 - sx1), lh + 2, 0xAA2B6CC4)
+				call('renderDrawBox', sx1, iy + 4, math.max(2, sx2 - sx1), lh + 2, 0xDC88694E)
 			end
 		end
 
 		-- Draw visible input text
 		local visText = to1251(u8sub(ch, viewStart + 1, viewEnd))
 		if visText ~= '' then
-			call('renderFontDrawText', font, visText, textX, iy + 5, 0xFFFFFFB8)
+			call('renderFontDrawText', font, visText, textX, iy + 5, 0xFFFDF8EE)
 		end
 
 		-- Draw pixel-exact 2px vertical blinking caret right after the character at `caret`
@@ -843,13 +852,18 @@ function U.drawChat()
 			local hintStr = scroll > 0
 				and i18n.t('chat_scrolled', scroll)
 				or i18n.t('chat_hint')
-			shadow(small, to1251(hintStr), cx, iy + ih + 3, 0xFFB8C4D0)
+			local hint=to1251(hintStr)
+			if not typing or (call('renderGetFontDrawTextLength',small,hint) or 0) <= cw-18 then
+				call('renderDrawBox',cx-6,iy+ih,cw,lh+1,0xBB000000)
+				shadow(small,hint,cx+2,iy+ih+2,0xFFE9DBBC)
+			end
 		end
 	end
 end
 
 local LOAD_KEYS = {'GAME50', 'GAME51', 'GAME52'}
-function U.drawCurtain()
+local waitSeconds
+function U.drawCurtain(seconds)
 	-- Native Zombie Andreas loading screen (matches SIM_TXT: Font 2, 0.5x1.25, GAME50..52)
 	call('useRenderCommands', true)
 	call('drawRect', 320.0, 240.0, 640.0, 480.0, 0, 0, 0, 255)
@@ -859,7 +873,13 @@ function U.drawCurtain()
 	call('setTextScale', 0.5, 1.25)
 	call('setTextEdge', 1, 0, 0, 0, 255)
 	local idx = (math.floor(os.clock() * 2) % 3) + 1
-	call('displayText', 320.0, 210.0, LOAD_KEYS[idx])
+	if seconds then
+		if waitSeconds~=seconds then
+			setGxtEntry('ZMPTURN',U.nativeText('Новый раунд через '..seconds..' с','New round in '..seconds..' s'))
+			waitSeconds=seconds
+		end
+	else waitSeconds=nil end
+	call('displayText',320.0,210.0,seconds and 'ZMPTURN' or LOAD_KEYS[idx])
 end
 
 -- A line low in the middle of the screen.
@@ -872,59 +892,276 @@ function U.drawHint(text)
 	shadow(font, text, (w - tw) / 2, h * 0.78, 0xFFFFFFFF)
 end
 
--- A list at the right of the screen: rows of {name, count}, the chosen one
--- highlighted, empty ones grey, and a hint under them.
-function U.drawMenu(title, rows, sel, hint)
-	if not fonts() or not small then return end
-	local w, h = call('getScreenResolution')
-	if not w then return end
-	local t1251 = to1251(title)
-	local h1251 = to1251(hint)
-	local twTitle = call('renderGetFontDrawTextLength', font, t1251) or 260
-	local twHint = call('renderGetFontDrawTextLength', small, h1251) or 260
-	local bw, lh = math.min(math.floor(w * 0.45), math.max(320, twTitle + 28, twHint + 28)), 20
-	local bh = 36 + #rows * lh + 26
-	local x, y = w - bw - 26, math.max(60, math.floor((h - bh) * 0.48))
-	drawBorderBox(x, y, bw, bh, 0xD40A0D12, 0x8070B8FF)
-	shadow(font, t1251, x + 12, y + 8, 0xFFFFD060)
-	for i, r in ipairs(rows) do
-		local ry = y + 32 + (i - 1) * lh
-		if i == sel then call('renderDrawBox', x + 4, ry - 2, bw - 8, lh, 0xAA2B6CC4) end
-		local color = r[2] > 0 and 0xFFFFFFFF or 0xFF808080
-		shadow(font, to1251(r[1]), x + 12, ry, color)
-		local n = tostring(r[2])
-		local tw = call('renderGetFontDrawTextLength', font, n) or 20
-		shadow(font, n, x + bw - 14 - tw, ry, color)
+U.pasteText = clipGet
+U.charCount = u8len
+function U.inputCharacter(key)
+	local cp=charToUnicode(key)
+	if cp and cp>=32 and cp~=127 and cp<=0xffff and (cp<0xd800 or cp>0xdfff) then return utf8char(cp) end
+end
+function U.trimCharacter(text)
+	local chars=u8split(text)
+	return u8sub(chars,1,#chars-1)
+end
+-- The Russian GTA font uses ZA's own FXT alphabet. Only fixed labels
+-- and validated companion names use GXT. Passwords stay out of it.
+-- The mod's debug alphabet (DBG46) uses its own font atlas, including
+-- distinct uppercase T and Cyrillic Т. The font has no separate ё.
+local glyph={
+	['А']='A',['Б']=128,['В']=139,['Г']=130,['Д']=131,['Е']='E',['Ё']='E',['Ж']=132,['З']=136,
+	['И']=133,['Й']=134,['К']='K',['Л']=135,['М']=150,['Н']=173,['О']='O',['П']=140,
+	['Р']='P',['С']='C',['Т']=143,['У']='Y',['Ф']=129,['Х']='X',['Ц']=137,['Ч']=141,
+	['Ш']=142,['Щ']=138,['Ъ']=144,['Ы']=145,['Ь']=146,['Э']=147,['Ю']=148,['Я']=149,
+	['а']='a',['б']=151,['в']=162,['г']=153,['д']=154,['е']='e',['ё']='e',['ж']=155,['з']=159,
+	['и']=156,['й']=157,['к']='k',['л']=158,['м']=175,['н']=174,['о']='o',['п']=163,
+	['р']='p',['с']='c',['т']=166,['у']='y',['ф']=152,['х']='x',['ц']=160,['ч']=164,
+	['ш']=165,['щ']=167,['ъ']=161,['ы']=168,['ь']=169,['э']=170,['ю']=171,['я']=172,
+}
+local function nativeText(ru,en)
+	if i18n.get()=='en' then return en end
+	return (ru:gsub('[\208\209][\128-\191]',function(ch)
+		local v=glyph[ch]
+		return type(v)=='number' and string.char(v) or v or '?'
+	end))
+end
+
+U.nativeText=nativeText
+function U.nameGlyph(ch)
+	if not ch then return end
+	if ch:match('^[a-zA-Z0-9_-]$') then return ch end
+	if i18n.get()~='en' and glyph[ch] then return nativeText(ch) end
+end
+function U.companionName(s)
+	setGxtEntry('ZEDITNM',nativeText('Имя напарника','Companion name')..'~n~~y~ '..s..'~w~_')
+end
+local calendarRU={'января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'}
+local calendarEN={'January','February','March','April','May','June','July','August','September','October','November','December'}
+-- Use ZAMP's own keys so changing language does not replace ZA's FXT entries.
+function U.inventoryLabels()
+	setGxtEntry('ZMPBAG',nativeText('Рюкзак','Backpack'))
+	for i=1,6 do
+		local item=i18n.t('item_'..i)
+		setGxtEntry('ZITEM'..i,nativeText(item,item))
 	end
-	shadow(small, h1251, x + 12, y + bh - 21, 0xFFB8C4D0)
+	setGxtEntry('ZFUEL',nativeText('Топливо','Fuel'))
+	setGxtEntry('ZMPQTY','~1~')
+	setGxtEntry('ZMPLTR',nativeText('~1~ ед.','~1~ units'))
+	setGxtEntry('ZMPNONE',nativeText('н/д','N/A'))
+	setGxtEntry('ZRETURN',nativeText('Вернитесь в зону спасения!','Return to the rescue zone!'))
+	setGxtEntry('ZCALL',nativeText('Вызвать спасателей','Call for rescue'))
+	setGxtEntry('ZDROP',nativeText('Вызвать груз','Request supplies'))
+	setGxtEntry('ZBANDS',nativeText('Модуляция','Radio band'))
+	setGxtEntry('ZFM',nativeText('Режим FM','FM radio'))
+	setGxtEntry('ZAM',nativeText('Режим AM','AM radio'))
+	setGxtEntry('ZSSB',nativeText('Режим SSB','SSB radio'))
+	local move='~g~~k~~GO_FORWARD~~w~ / ~g~~k~~GO_BACK~~w~   '
+	local pick='~n~~b~~k~~PED_SPRINT~~w~   '..nativeText('Выбрать','Select')..
+		'~n~~y~~k~~VEHICLE_ENTER_EXIT~~w~   '..nativeText('Назад','Back')
+	setGxtEntry('ZBANDHL',move..nativeText('Выбор модуляции','Radio band')..pick)
+	setGxtEntry('ZFMHELP',move..nativeText('Выбор действия','Choose action')..pick)
 end
 
-function U.drawEvac(timeStr, inZone)
-	if not timeStr or not inZone or not fonts() then return end
-	local w, h = call('getScreenResolution')
-	if not w then return end
-	-- Native-style right-side countdown matching Zombie Andreas's INV53 timer
-	-- ("Осталось времени   07:42") whenever the player enters the evacuation zone.
-	local label = to1251(i18n.t('evac_left'))
-	local val = to1251(timeStr)
-	local y = math.floor(h * 0.24)
-	local rx = math.floor(w * 0.945)
-	local vw = call('renderGetFontDrawTextLength', font, val) or 40
-	local lw = call('renderGetFontDrawTextLength', font, label) or 110
-	shadow(font, label, rx - vw - lw - 24, y, 0xFFD8D8D8)
-	shadow(font, val, rx - vw, y, 0xFFD8D8D8)
+function U.roundLabels(month)
+	local m=month or mem.u8(0xB70155)
+	local pick=nativeText('~g~W / S~w~   Персонаж~n~~r~Shift~w~   Сменить набор~n~~b~Пробел~w~   Выбрать~n~~p~ЛКМ~w~   Случайный выбор',
+		'~g~W / S~w~   Character~n~~r~Shift~w~   Next set~n~~b~Space~w~   Select~n~~p~LMB~w~   Randomize')
+	setGxtEntry('ZMYHELP',pick..nativeText('~n~~y~Enter~w~   Пропустить','~n~~y~Enter~w~   Skip'))
+	setGxtEntry('ZTMHELP',pick)
+	setGxtEntry('ZNAMEHL',nativeText('Введите имя напарника~n~~b~Пробел~w~   Подтвердить~n~~y~Enter~w~   Назад',
+		'Enter a name~n~~b~Space~w~   Confirm~n~~y~Enter~w~   Back'))
+	U.companionName('')
+	local yes='~n~~b~~k~~CONVERSATION_YES~~w~  '
+	local no='     ~r~~k~~CONVERSATION_NO~~w~  '
+	setGxtEntry('ZANIM',nativeText('Стиль анимации~n~~b~ 1 ~w~ Обычный     ~r~ 2 ~w~ Мускулистый     ~y~ 3 ~w~ Толстый',
+		'Animation style~n~~b~ 1 ~w~ Regular     ~r~ 2 ~w~ Muscular     ~y~ 3 ~w~ Heavy'))
+	setGxtEntry('ZAREA',nativeText('Где начать игру?~n~~b~ 1 ~w~ Лос-Сантос     ~g~ 2 ~w~ Сан-Фиерро     ~r~ 3 ~w~ Лас-Вентурас~n~~y~ 4 ~w~ За городом     ~p~ 5 ~w~ Случайное место',
+		'Starting location~n~~b~ 1 ~w~ Los Santos     ~g~ 2 ~w~ San Fierro     ~r~ 3 ~w~ Las Venturas~n~~y~ 4 ~w~ Countryside     ~p~ 5 ~w~ Random'))
+	setGxtEntry('ZSIDE',nativeText('Кем начать игру?','Who do you want to play as?')..yes..nativeText('Выживший','Survivor')..no..nativeText('Отморозок','Thug'))
+	local confirm=yes..nativeText('Да','Yes')..no..nativeText('Нет','No')
+	setGxtEntry('ZCARHLP', '~g~~k~~GO_FORWARD~~w~ / ~g~~k~~GO_BACK~~w~   '..nativeText('Выбор слота','Select slot')..
+		'~n~~b~~k~~PED_SPRINT~~w~   '..nativeText('Сохранить или забыть','Save or forget')..
+		'~n~~y~~k~~VEHICLE_ENTER_EXIT~~w~   '..nativeText('Назад','Back'))
+	setGxtEntry('ZCARHDR',nativeText('Меню транспорта','Vehicles'))
+	setGxtEntry('ZCARSLO',nativeText('Выберите слот','Choose a slot'))
+	setGxtEntry('ZEMPTY0',nativeText('СЛОТ ПУСТ','EMPTY SLOT'))
+	setGxtEntry('ZCARBRK',nativeText('~r~Сначала почините машину.','~r~Repair the vehicle first.'))
+	setGxtEntry('ZCARTYP',nativeText('~r~Этот вид транспорта нельзя сохранить.','~r~You cannot save this type of vehicle.'))
+	setGxtEntry('ZCARKET',nativeText('~r~Эшер может сохранить только свой Keter.','~r~Asher can only save his Keter.'))
+	setGxtEntry('ZCARONE',nativeText('Личный транспорт сохранён.','Vehicle saved.'))
+	setGxtEntry('ZCARCLR',nativeText('Личный транспорт забыт.','Vehicle removed.'))
+	setGxtEntry('ZCAROUT',nativeText('Машина из слота ~y~~1~~w~ забыта.','Removed vehicle from slot ~y~~1~~w~.'))
+	setGxtEntry('ZCARDUP',nativeText('Эта машина уже сохранена в другом слоте.','This vehicle is already saved in another slot.'))
+	setGxtEntry('ZCARSAV',nativeText('Машина сохранена в слоте ~y~ ~1~','Vehicle saved in slot ~y~ ~1~'))
+	local forget=nativeText('Забыть машину?','Forget this vehicle?')
+	local items=nativeText('Вещи вернутся в рюкзак.','Items will return to your backpack.')
+	setGxtEntry('ZCARDEL',forget..'~n~'..items..nativeText(' Улучшения двигателя пропадут.',' Engine upgrades will be lost.')..confirm)
+	setGxtEntry('ZCARDEB',forget..'~n~'..items..confirm)
+	setGxtEntry('ZCARDEC',forget..confirm)
+	setGxtEntry('ZSKINOK',nativeText('Выбрать этого персонажа?','Play as this character?')..confirm)
+	setGxtEntry('ZNPCOK',nativeText('Взять напарника в команду?','Recruit this companion?')..confirm)
+	setGxtEntry('ZCREWOK',nativeText('Выбрать напарников?','Choose your companions?')..confirm)
+	setGxtEntry('ZCREWAD',nativeText('Закончить набор команды?','Finish assembling your team?')
+		..yes..nativeText('Готово','Finish')..no..nativeText('Добавить','Add another'))
+	local counter=nativeText('Персонаж','Character')..'  ~b~~1~~w~ / ~b~~1~'
+	setGxtEntry('ZSKINNO',counter)
+	setGxtEntry('ZSKINTP',counter..'~n~~r~'..nativeText('Для этой модели доступен только вид от третьего лица','Third-person view only for this model'))
+	setGxtEntry('ZMPDATE',nativeText('~1~ '..(calendarRU[m] or ''),'~1~ '..(calendarEN[m] or '')))
+	setGxtEntry('ZMEET',nativeText('Место встречи','Meeting point'))
+	setGxtEntry('ZMEETH',nativeText('Передать группе метку с карты или свое место','Send your waypoint or current location to the group'))
 end
 
-function U.drawStatus(text)
-	if not fonts() or not small then return end
-	local _, _, cx, cy = chatLayout()
-	shadow(small, text, cx, cy - 26, 0xFFB8C4D0)
+function U.giveLabels(nick)
+	local header = nativeText('Для ', 'To ') .. nick
+	setGxtEntry('ZMPTO',header)
+	local give='~b~~k~~CONVERSATION_YES~ / '
+	setGxtEntry('ZMPGIVE',nativeText(
+		'~g~W / S~w~   Выбор предмета~n~'..give..'Пробел~w~   Передать~n~~y~Enter~w~   Выход',
+		'~g~W / S~w~   Select item~n~'..give..'Space~w~   Give~n~~y~Enter~w~   Exit'))
+end
+
+function U.dockLabel(key)
+	U.boardKey=key
+	local hint='~b~'..key..'~w~   '
+	setGxtEntry('ZMPDOCK',hint..nativeText('Сесть в катер','Board the boat'))
+end
+
+local denials={
+	{'Игрок ушел', 'Player left'}, {'Вы в разных группах', 'Not in your group'},
+	{'Оба должны быть на ногах', 'Both players must be on foot'},
+	{'Подойдите ближе', 'Move closer'}, {'Рюкзак обновляется', 'Updating inventory'},
+	{'Нет канистры', 'No fuel can'}, {'У напарника уже есть канистра', 'Already has a can'},
+	{'Не хватает предметов', 'Not enough items'}, {'У напарника уже есть рация', 'Already has a radio'},
+	{'У напарника нет места в рюкзаке', 'Their backpack is full'},
+}
+function U.giveNotice(kind,reason)
+	local why=denials[reason]
+	local msg=kind==1 and nativeText('Предмет передан','Item sent')
+		or why and nativeText(why[1],why[2])
+		or kind==2 and nativeText('Передать не удалось','Transfer failed')
+		or nativeText('Нет в рюкзаке','Item missing')
+	call('printStringNow',msg,kind==1 and 1200 or 2200)
+end
+
+function U.placeLabels()
+	setGxtEntry('ZMPHEAD',nativeText('Продолжить','Continue'))
+	setGxtEntry('ZMPASK',nativeText('Где появиться?','Where to start?'))
+	setGxtEntry('ZMPLAST',nativeText('Место выхода','Last location'))
+	setGxtEntry('ZMPRAND',nativeText('Случайная точка','Random location'))
+	setGxtEntry('ZMPHELP',nativeText('~g~W / S~w~   Выбор~n~~b~Enter~w~   Начать','~g~W / S~w~   Select~n~~b~Enter~w~   Start'))
+end
+
+local function width(f,s) return call('renderGetFontDrawTextLength',f,s) or 0 end
+local function fit(f,s,space)
+	if width(f,s)<=space then return s end
+	while #s>0 and width(f,s..'...')>space do s=s:sub(1,-2) end
+	return s..'...'
+end
+local function right(f,s,x,y,color)
+	shadow(f,s,x-width(f,s),y,color)
+end
+local function box(x,y,w,h,c)
+	call('renderDrawBox',math.floor(x),math.floor(y),math.ceil(w),math.ceil(h),c)
+end
+
+local loginFont,loginHint,heading,scale
+local function panelFonts(w,h)
+	local sz=math.max(8,math.min(32,math.floor(math.min(w/92,h/62))))
+	if scale~=sz then
+		for _,f in pairs({loginFont,loginHint,heading}) do pcall(renderReleaseFont,f) end
+		scale=sz
+		loginFont=call('renderCreateFont','Arial',sz,5)
+		loginHint=call('renderCreateFont','Arial',math.max(8,math.floor(sz*0.80)),5)
+		heading=call('renderCreateFont','Arial Black',math.floor(sz*1.48),4)
+	end
+	return loginFont or font,loginHint or small,heading or font,sz
+end
+
+function U.drawLogin(nick,signup,second,count,busy,err)
+	if not fonts() then return end
+	local w,h=call('getScreenResolution')
+	if not h then return end
+	local function t(ru,en) return to1251(i18n.get()=='en' and en or ru) end
+	local f,sm,title,sz=panelFonts(w,h)
+	local headingText=signup and t('РЕГИСТРАЦИЯ','REGISTER') or t('ВХОД','SIGN IN')
+	local prompt=second and t('Повторите пароль','Repeat password') or
+		signup and t('Придумайте пароль','Choose a password') or t('Пароль','Password')
+	local action=second and t('Создать','Register') or signup and t('Далее','Next') or t('Войти','Sign in')
+	local hints={{'Enter',action,0xFF92D576},{'Tab',signup and t('Ко входу','Sign in') or t('Регистрация','Register'),0xFF8CBEED},
+		{'Esc',t('Выйти','Exit'),0xFFF08377}}
+	local controls=0
+	for _,v in ipairs(hints) do controls=controls+width(sm,v[1])+width(sm,v[2])+math.ceil(sz*0.45) end
+	local pad=math.floor(sz*1.2)
+	local bw=math.min(w-pad*2,math.max(sz*34,controls+pad*5))
+	local x,y=math.floor((w-bw)/2),math.floor((h-sz*11.45-4)/2)
+	local left,last=x+pad,x+bw-pad
+	box(x,y,bw,sz*9,0xCE000000)
+	shadow(title,headingText,left,y+math.floor(sz*0.38),0xFFE12F2B)
+	right(f,fit(f,to1251(nick),bw-3*pad-width(title,headingText)),last,y+sz,0xFFF3EBDB)
+	local fy=y+math.floor(sz*3.65)
+	box(x,fy,bw,sz*2.9,0xDE665141)
+	shadow(f,prompt,left,fy+math.floor(sz*0.63),0xFFFFF5DD)
+	local gap=bw-3*pad-width(f,prompt)
+	local mask=string.rep('*',math.min(count,math.floor((gap-sz)/math.max(1,width(f,'*')))))
+	right(f,mask,last-5,fy+math.floor(sz*0.76),0xFFFFFFFF)
+	if not busy and os.clock()%1<0.58 then box(last-2,fy+sz*0.65,2,sz*1.5,0xFFF6D690) end
+	local note=busy and t('Проверяем...','Checking...') or err and to1251(err) or
+		signup and t('От 10 до 96 символов','10 to 96 characters') or t('Впервые на сервере? Нажмите Tab','New here? Press Tab')
+	shadow(sm,fit(sm,note,bw-2*pad-5*sz),left,y+sz*7,err and 0xFFFF8C80 or 0xFFF3ECDC)
+	right(sm,layoutTag(),last,y+sz*7,0xFFDEBE80)
+	local hy=y+sz*9+4
+	box(x,hy,bw,sz*2.45,0xCE000000)
+	local px=left
+	for _,v in ipairs(hints) do
+		shadow(sm,v[1],px,hy+math.floor(sz*0.55),v[3])
+		px=px+width(sm,v[1])+math.ceil(sz*0.45)
+		shadow(sm,v[2],px,hy+math.floor(sz*0.55),0xFFFFFFFF)
+		px=px+width(sm,v[2])+math.floor((bw-2*pad-controls)/2)
+	end
+end
+
+-- Use one measured footprint for AFK, name and bars. Hide the whole
+-- tag at an edge or over native counters instead of cutting the name.
+local function drawPlayerLabel(p,id,s,now,x,y,sw,sh,waves)
+	local name=to1251(string.format('%s (%d)',p.nick or '?',id))
+	local tw=width(font,name)
+	local away,aw=nil,0
+	if p.afk then
+		local delta=now and p.afkSince and (now-p.afkSince)%4294967296 or 0
+		local sec=delta<2147483648 and math.floor(delta/1000) or 0
+		away=to1251(sec>=60 and i18n.t('afk_min',math.floor(sec/60),sec%60) or i18n.t('afk_sec',sec))
+		aw=width(small or font,away)
+	end
+	local scale=math.max(0.8,sh/1080)
+	local half=math.max(tw,aw,52*scale)/2+4
+	local top=y-(away and 25 or 9)*scale
+	local bottom=y+(s.ar and s.ar>0 and 28 or 21)*scale
+	if x-half<0 or x+half>sw or top<3 or bottom>sh-3 then return end
+	if x+half>sw*0.79 and top<sh*0.27 then return end
+	if waves and x+half>sw*0.7 and top<sh*0.60 and bottom>sh*0.29 then return end
+	if x-half<sw*0.16 and bottom>sh*0.70 then return end
+	if x-half<sw*0.41 and (top<(U.chatBottom or 0) or U.helpVisible and top<sh*0.25) then return end
+	if away then shadow(small or font,away,x-aw/2,y-23*scale,0xFFFFCC44) end
+	shadow(font,name,x-tw/2,y-8*scale,p.color or 0xFFFFFFFF)
+	local hp=math.max(0,math.min(100,s.hp or 0))
+	local ar=math.max(0,math.min(100,s.ar or 0))
+	local barY=y+13*scale
+	local barW=math.floor(50*scale)
+	local barH=math.max(3,math.floor(4*scale))
+	local left=math.floor(x-barW/2)
+	box(left-1,barY-1,barW+2,barH+2,0xCC000000)
+	if hp>0 then box(left,barY,math.max(1,barW*hp/100),barH,0xFFC03030) end
+	if ar>0 then
+		box(left-1,barY+barH+2,barW+2,barH+2,0xCC000000)
+		box(left,barY+barH+3,math.max(1,barW*ar/100),barH,0xFFD0D0D0)
+	end
 end
 
 -- Name tag with health and armour bars over every other player within 100 m
 -- that is in line of sight, like SA-MP.
 function U.drawTags(players, ents, srvNow, mode)
-	if not fonts() then return end
+	if U.panelOpen() or typing or not fonts() then return end
+	local sw,sh=chatLayout()
+	mode=type(mode)=='string' and mode:lower() or ''
+	local waves=mode:find('^crazy') or mode:find('^versus') or mode:find('^hold')
 	if mem.u8(mem.MENU_ACTIVE) ~= 0 then return end
 	local me = mem.playerPed()
 	if me == 0 or mem.f32(me + mem.P_HEALTH) <= 0 then return end
@@ -939,7 +1176,7 @@ function U.drawTags(players, ents, srvNow, mode)
 		if r and r.copy and r.samples and #r.samples > 0 then
 			local s = r.samples[#r.samples]
 			local rArea = (s and s.area) or 0
-			if rArea == myArea then
+			if rArea == myArea and not r.awaitCar and (r.made or s.seat==255) then
 				local x, y, z = s.x, s.y, s.z
 				local ptrOk = r.ptr and r.ptr ~= 0 and r.made and r.kind == 1 and r.handle
 					and mem.fromHandle(mem.PED_POOL, mem.PED_SIZE, r.handle) == r.ptr
@@ -959,29 +1196,7 @@ function U.drawTags(players, ents, srvNow, mode)
 						local sx, sy = call('convert3DCoordsToScreen', x, y, z + 1.2)
 						if clear ~= false and sx and sy and sx == sx and sy == sy
 							and sx > 0 and sy > 0 and sx < 20000 and sy < 20000 then
-							if p.afk then
-								local sec = 0
-								if srvNow and p.afkSince then
-									local d = (srvNow - p.afkSince) % 4294967296
-									if d < 2147483648 then sec = math.floor(d / 1000) end
-								end
-								local afkText = sec >= 60
-									and to1251(i18n.t('afk_min', math.floor(sec / 60), sec % 60))
-									or to1251(i18n.t('afk_sec', sec))
-								local aw = call('renderGetFontDrawTextLength', small or font, afkText) or 40
-								shadow(small or font, afkText, sx - aw / 2, sy - 20, 0xFFFFCC44)
-							end
-							local name = to1251(string.format('%s (%d)', p.nick or '?', id))
-							local tw = call('renderGetFontDrawTextLength', font, name) or 60
-							shadow(font, name, sx - tw / 2, sy - 6, p.color or 0xFFFFFFFF)
-							local hp = math.max(0, math.min(100, s.hp or 0))
-							call('renderDrawBox', sx - 26, sy + 10, 52, 6, 0xC0000000)
-							call('renderDrawBox', sx - 25, sy + 11, 50 * hp / 100, 4, s.dead and 0xFF606060 or 0xFFC03030)
-							local ar = math.max(0, math.min(100, s.ar or 0))
-							if ar > 0 then
-								call('renderDrawBox', sx - 26, sy + 17, 52, 6, 0xC0000000)
-								call('renderDrawBox', sx - 25, sy + 18, 50 * ar / 100, 4, 0xFFD0D0D0)
-							end
+							drawPlayerLabel(p,id,s,srvNow,sx,sy,sw,sh,waves)
 						end
 					end
 				end
@@ -1001,8 +1216,7 @@ function U.drawTags(players, ents, srvNow, mode)
 		end
 		localInf = not hasGun
 	end
-	mode = type(mode) == 'string' and mode:lower() or ''
-	local spec3DMode = mode:find('^crazy') ~= nil or mode:find('^versus') ~= nil or mode:find('^hold') ~= nil
+	local spec3DMode = waves ~= nil
 	local placed = 0
 	for id, r in pairs(ents) do
 		if placed >= 28 then break end

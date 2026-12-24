@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
     fprintf(hdr, "/* Auto-generated encrypted stripped LuaJIT 2.1 bytecode blobs */\n#pragma once\n#include <stdint.h>\n#include <stddef.h>\n\n");
 
     const char *mods[] = {
-        "aggro", "boot", "camp", "fixes", "group", "gunmenu", "i18n", "inv", "keys", "match",
+        "aggro", "boot", "camp", "fixes", "group", "garage", "gunmenu", "i18n", "inv", "journal", "keys", "match",
         "mem", "names", "net", "proto", "rules", "scripttext", "seat",
         "shot", "state", "ui", "weapons", "world", NULL
     };

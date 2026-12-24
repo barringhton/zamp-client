@@ -1,28 +1,27 @@
-# Building ZAMP Client (`zamp.exe` + `zamp.dll`)
+# Building the ZAMP client
 
 English | [Русский](BUILD-ru.md)
 
-## Requirements
-- **Visual Studio 2022** with C++ desktop development (`vcvars32.bat`, x86 `cl.exe`).
-- **.NET Framework 4.x** (`C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe`, preinstalled on Windows).
-- Game's **`lua51.dll`** in the parent game directory (`<game_root>\lua51.dll`) - used to emit LuaJIT 2.1 stripped bytecode compatible with MoonLoader.
+Use Windows, Visual Studio 2022 with the x86 C++ toolchain, .NET Framework 4.x and a local Zombie Andreas Complete Final 81.9e installation. Put the repository in a subdirectory of the game so that `..\lua51.dll` points to the game's LuaJIT library.
 
-## Build (single command)
-From the repository root:
+## Build and package
+
+From the repository root, run
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\client\build.ps1
+powershell -ExecutionPolicy Bypass -File .\client\build.ps1 -OutputDir .\dist\client -Package
 ```
 
-### What `build.ps1` does
-1. Compiles `client\compile_bc.c` -> `client\compile_bc.exe` (x86).
-2. Runs `compile_bc.exe` against `<game_root>\lua51.dll`:
-   - compiles `game\moonloader\zamp.lua` and `game\moonloader\zamp\*.lua` into stripped LuaJIT 2.1 bytecode;
-   - encrypts each module into `client\zamp_blobs.h`;
-   - compiles the bootstrap loader into `launcher\BootStub.cs`.
-3. Compiles `client\zamp_dll.c` (`/O2 /MT /LD`, x86) -> `<game_root>\zamp.dll`.
-4. Compiles `launcher\*.cs` via `csc.exe` -> `<game_root>\zamp.exe`.
+The build produces `dist/zamp-client.zip` with `zamp.exe`, `zamp.dll`, `data/peds.ide` and `data/script/main.scm`. Without `-OutputDir` it writes the executable and DLL to the game directory. Close the game first. Use `-SkipLauncher` without `-Package` to rebuild only the DLL.
 
-To rebuild only `zamp.dll` without rebuilding `zamp.exe`:
+The build generates `client/zamp_blobs.h` and `launcher/BootStub.cs` from the Lua sources. To redraw the embedded ZA icon, run `powershell -ExecutionPolicy Bypass -File .\tools\build_icon.ps1` before building.
+
+## Native script changes
+
+Ordinary builds use the included `launcher/NativeScript.cs`. If you change `scm/Session.txt`, place the compatible 81.9e source tree under `zombie-andreas-main/zombie-andreas-main`. Use Python 3.10+ and the ZA edition of Sanny Builder 3.
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\client\build.ps1 -SkipLauncher
+python tools/build_scm.py build --compiler ".\sb3\ZA Sanny Builder 3\sanny.exe"
 ```
+
+The tool applies the files in `scm/systems` to a staging copy, then exports the network code and checks the mission table against `data/script/main.scm`. Rebuild the client afterwards. Keep the release base intact. The launcher applies the network session changes when the game starts and restores the base on exit.

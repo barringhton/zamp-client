@@ -18,6 +18,8 @@ local group = require 'zamp.group'
 local scripttext = require 'zamp.scripttext'
 local seat = require 'zamp.seat'
 local inv = require 'zamp.inv'
+local garage = require 'zamp.garage'
+local journal = require 'zamp.journal'
 local weapons = require 'zamp.weapons'
 local gunmenu = require 'zamp.gunmenu'
 local match = require 'zamp.match'
@@ -56,12 +58,590 @@ local session, net
 local welcomed = false
 local kicked
 local info = {}
+local account = {page='password', pass='', index=1}
+function account.timed()
+	return info.auto==2 or info.auto==6 or info.auto==9
+end
+function account.hasRescue()
+	return info.auto==1 or account.timed()
+end
+function account.hasGarage()
+	return info.auto==0 or account.hasRescue()
+end
+function account.warSide(b)
+	for n,off in ipairs({0xc6f8,0xc70c,0xc72c,0xc728}) do
+		if mem.i32(b+off)==1 then return n end
+	end
+end
+local function lang(ru,en) return i18n.get()=='en' and en or ru end
+ffi.cdef[[
+int __cdecl zamp_login(const char*,int,const char*,int);
+int __cdecl zamp_poll(char*);
+]]
+function account.input(msg,key)
+	local a=account
+	if msg~=wm.WM_KEYDOWN and msg~=wm.WM_CHAR and msg~=wm.WM_KEYUP then return end
+	consumeWindowMessage(true,false)
+	if key==17 or key==162 or key==163 then a.ctrl=msg==wm.WM_KEYDOWN end
+	if msg==wm.WM_KEYDOWN and key==27 then a.pass=''; account.quit(); ffi.C.ExitProcess(0); return end
+	if msg==wm.WM_KEYUP or a.busy or a.restartAt then return end
+	if a.page=='password' then
+		if msg==wm.WM_CHAR and not a.ctrl then
+			local ch=ui.inputCharacter(key)
+			if ch and ui.charCount(a.pass)<96 then a.error=nil; a.pass=a.pass..ch end
+		elseif msg==wm.WM_KEYDOWN then
+			if key==86 and a.ctrl then
+				local value=ui.pasteText()
+				if value and not value:find('%c') and ui.charCount(value)<=96 then a.error=nil; a.pass=value
+				else a.error=lang('Проверьте длину и символы пароля','Check the password length and characters') end
+			elseif key==8 then a.error=nil; a.pass=ui.trimCharacter(a.pass)
+			elseif key==9 then a.signup=not a.signup; a.error=nil; a.first=nil; a.pass=''
+			elseif key==13 then
+				if ui.charCount(a.pass)<10 then a.error=lang('Введите хотя бы 10 символов','Enter at least 10 characters'); return end
+				if a.signup then
+					if not a.first then a.first,a.pass,a.error=a.pass,'',nil; return end
+					if a.first~=a.pass then
+						a.pass,a.first,a.error='',nil,lang('Пароли не совпали. Попробуйте ещё раз','Passwords do not match. Try again')
+						return
+					end
+					a.first=nil
+				end
+				a.busy=a.dll.zamp_login(session.host,session.port,session.nick..'\n'..a.pass,a.signup and 1 or 0)==1
+				a.pass=''
+				a.error=not a.busy and lang('Не удалось начать вход','Could not sign in') or nil
+			end
+		end
+	elseif msg==wm.WM_KEYDOWN and a.page=='place' then
+		if key==38 or key==40 or key==87 or key==83 then a.index=3-a.index
+		elseif key==13 or key==32 then
+			a.resume=a.index==1
+			a.page=nil
+			a.pending=true
+		end
+	end
+end
+
+function account.draw()
+	local a=account
+	local w,h=getScreenResolution()
+	if a.page~='place' or a.restartAt then renderDrawBox(0,0,w,h,0x55000000) end
+	if a.restartAt then ui.drawHint(lang('Загрузка...','Loading...')); return end
+	if a.page=='password' then
+		if a.busy then
+			local out=ffi.new('char[65]')
+			local status=a.dll.zamp_poll(out)
+			if status>1 then
+				a.busy=false
+				if status==200 then
+					a.hello=P.writer(180):str(session.nick,48):u16(P.PROTO):str(i18n.get(),8):str(ffi.string(out),64):string()
+					a.page='wait'; a.waitSince=clock(); a.signup=false
+					return
+				end
+				local invalid=lang('Проверьте ник и пароль','Check your nickname and password')
+				a.error=({[400]=invalid,[401]=a.signup and lang('Ник занят. Нажмите Tab для входа','Name taken. Press Tab to sign in') or invalid,
+					[409]=lang('Этот ник занят','This nickname is taken'),
+					[429]=lang('Попробуйте через несколько секунд','Try again in a few seconds'),
+					[503]=lang('Проверьте адрес и сертификат сервера','Check the server address and certificate')})[status]
+					or lang('Сервер входа недоступен','Login server unavailable')
+			end
+		end
+		ui.drawLogin(session.nick,a.signup,a.first~=nil,ui.charCount(a.pass),a.busy,a.error)
+	elseif a.page=='place' then
+		-- Native panel lives in Session.txt, including the control legend.
+		return
+	elseif clock()-a.waitSince>12000 then
+		a.page,a.hello,a.error='password',nil,lang('Нет ответа. Повторите вход','No reply. Please sign in again')
+	else ui.drawHint(lang('Подключение...','Connecting...')) end
+end
+
+-- Stable wire order of the 81.9e counters. The launcher redirects the
+-- corresponding SCM instructions to a separate file before the game starts.
+account.statKeys={}
+for k in ('STATS_AIRDROPS_GOT STATS_ARMY_CAMPS_CLEARED STATS_ARMY_HELI_KILLED STATS_ARMY_KILLED STATS_ARMY_RHINO_KILLED STATS_BANDIT_HELI_KILLED STATS_BANDITS_CAMPS_CLEARED STATS_BANDITS_KILLED STATS_BANKA_FIND STATS_BANKA_USE STATS_BENZIN_IN_CAR_TOTAL STATS_BENZIN_LOST STATS_BINT_FIND STATS_BINT_USE STATS_BLEEDINGS_GOT STATS_BULLETS_FIRED STATS_BULLETS_THAT_HIT STATS_CANNIBALS_KILLED STATS_CAR_OBISKENO STATS_CARS_BLOWED STATS_CARS_HACKED STATS_CHARGER_KILLED STATS_CHASE_COUNT STATS_CORPSEBACKPACK_LOOTED STATS_CRAZY_COMPLETED STATS_DAYS_PASSED STATS_DEATHS_BY_WITCH STATS_DISTANCE_BY_BIKE STATS_DISTANCE_BY_BOAT STATS_DISTANCE_BY_CAR STATS_DISTANCE_BY_FOOT STATS_DISTANCE_BY_HELICOPTER STATS_DISTANCE_BY_PLANE STATS_DISTANCE_BY_WATER STATS_ENGINES_WORK STATS_FALL_DEATHS STATS_FERMERS_HELI_KILLED STATS_FERMERS_KILLED STATS_FIRE_DEATHS STATS_FIRE_STARTED STATS_FRACTION_WAR_COMPLETED STATS_HEADSHOOTS_GOT STATS_HEADSHOTS STATS_HEAL_FIND STATS_HEAL_USE STATS_HOURS_PLAYED STATS_HOUSE_CRACKED STATS_HOUSES_LOOTED STATS_HUNTER_KILLED STATS_INFECTED_DEATHS STATS_INFECTED_ZONES_CLEARED STATS_JIMMY_FIND STATS_JIMMY_USE STATS_KANISTRA_FIND STATS_KANISTRA_FINDED STATS_KANISTRA_FUEL_IN_TOTAL STATS_KANISTRA_USE STATS_MARODERS_KILLED STATS_MINUTES_PLAYED STATS_MISSIONS_FAILED STATS_MONTHS_PASSED STATS_NESTS_CLEARED STATS_PEOPLE_DEATHS STATS_POLICE_HELI_KILLED STATS_POPITKA_ENGINE STATS_PUST_BAGA STATS_QUESTS_COMPLETED STATS_RAIDS_FAILED STATS_RAIDS_PASSED STATS_RANDOM_ACTORS_SEE STATS_SECONDS_PLAYED STATS_STORY_COMPLETED STATS_SURV_AGRED STATS_SURV_COMPLETED STATS_SURVIVORS_KILLED STATS_SWAT_KILLED STATS_TANK_KILLED STATS_TEAMMATE_BETRAYS_FROM STATS_TEAMMATE_BETRAYS_TO STATS_TEAMMATES_GOT STATS_TEAMMATES_KILLED STATS_TRADERS_KILLED STATS_TREASURES_COLLECTED STATS_TREASURES_TRAPS STATS_VERSUS_COMPLETED STATS_WEAPON_FIND STATS_WITCH_AGRED STATS_WITCH_KILLED STATS_WITCHS_BURNED STATS_Z_KILLED_COLD STATS_Z_KILLED_VEH STATS_ZOMBIE_CLOWN_KILLED STATS_ZOMBIE_FIRE_KILLED STATS_ZOMBIE_HAZMAT_KILLED STATS_ZOMBIE_KILLED STATS_ZOMBIE_SWAT_KILLED'):gmatch('%S+') do table.insert(account.statKeys,k) end
+table.insert(account.statKeys,'STATS_GAS_DEATHS')
+for i=1,14 do table.insert(account.statKeys,'SALVATION_POINT'..i..'_GOT') end
+table.insert(account.statKeys,'SALVATION_POINT_GOT_TOTAL')
+for i=1,18 do table.insert(account.statKeys,'MUTATION'..i..'_GOT') end
+table.insert(account.statKeys,'MUTATION_GOT_TOTAL')
+for i=1,10 do table.insert(account.statKeys,'LORE_TAPE'..i..'_GOT') end
+for _,k in ipairs({'SA','VC','LC','LCS','VCS'}) do table.insert(account.statKeys,'PACKAGES_'..k..'_GOT') end
+table.insert(account.statKeys,'TOTAL_SPAWNS')
+assert(#account.statKeys==147)
+function account.cache(rd)
+	local rows={'[SCR]'}
+	for i=1,147 do rows[#rows+1]='ACHIEVEMENT'..i..'_GOT='..rd:u8() end
+	for _,k in ipairs(account.statKeys) do rows[#rows+1]=k..'='..rd:u32() end
+	if rd.bad then return end
+	local f=io.open(getGameDirectory()..'\\saves\\ZAMP.set','wb')
+	if not f then return end
+	f:write(table.concat(rows,'\r\n')..'\r\n')
+	f:close()
+	return true
+end
+function account.appendStats(w)
+	local f=io.open(getGameDirectory()..'\\saves\\ZAMP.set','rb')
+	if not f then return end
+	local values={}
+	for line in f:lines() do
+		local k,n=line:match('^([%w_]+)%s*=%s*(%d+)')
+		if k then values[k]=tonumber(n) end
+	end
+	f:close()
+	if not values.ACHIEVEMENT147_GOT or not values.STATS_ZOMBIE_KILLED then return end
+	for i=1,147 do w:u8(values['ACHIEVEMENT'..i..'_GOT']==1 and 1 or 0) end
+	for _,k in ipairs(account.statKeys) do w:u32(math.min(2147483647,values[k] or 0)) end
+	return true
+end
+-- VariablesSet, C_DOOR and PERK_SH, build 81.9e. Each entry is
+-- {rank global, required rank}, in the native purchase menu order.
+do
+	local ranks={}
+	local function add(offset,count)
+		for level=1,count do ranks[#ranks+1]={offset,level} end
+	end
+	for offset=0x8928,0x8940,4 do add(offset,3) end
+	add(0x8944,1); add(0x8948,2)
+	for offset=0x894c,0x8960,4 do add(offset,1) end
+	add(0x896c,1); add(0x8970,1); add(0x8974,2); add(0x8978,2)
+	add(0x3e78,2); add(0x3f04,1); add(0x3f08,1); add(0xd57c,2)
+	ranks[43]={0x8974,3}
+	add(0xe3a4,1); add(0xd580,1)
+	ranks[46]={0x894c,2}
+	add(0xf7fc,1)
+	ranks[48]={0x8954,2}
+	add(0xd2c4,1); add(0xdc50,1)
+	assert(#ranks==50)
+	function account.readSkills(rd)
+		local v={level=rd:u8(),points=rd:u16(),xp=rd:u32(),target=rd:u32(),perks={}}
+		for i=1,#ranks do v.perks[i]=rd:u8()==1 end
+		return v
+	end
+	function account.writeSkills(w,b)
+		local function value(off,limit)
+			return math.min(limit,math.max(0,mem.i32(b+off)))
+		end
+		w:u8(value(0xc5dc,38)):u16(value(0xc5e0,9999)):u32(value(0xc5e4,2147483647)):u32(value(0xc5e8,2147483647))
+		for _,rule in ipairs(ranks) do w:u8(value(rule[1],3)>=rule[2] and 1 or 0) end
+	end
+
+	-- The first part of PERK_SH gives a random starting build. On resume
+	-- keep its thread creation and menu, replacing just the initial roll with
+	-- calls to the original PERK_INSTALL subroutine in dependency order.
+	function account.prepareSkills(b)
+		local v=account.skills
+		if not account.pending or not v or v.level==0 or not account.hasRescue() then return end
+		local at=b+0x35e7a7
+		if mem.u32(at)~=0x000400d6 or mem.u32(b+0x3624ff)~=0x06030006 or mem.u32(b+0x35f186)~=0x00040001 then
+			ui.log('ZAMP: PERK_SH layout mismatch')
+			return
+		end
+		local function setByte(var,n)
+			mem.w16(at,4); mem.w8(at+2,2); mem.w16(at+3,var); mem.w8(at+5,4); mem.w8(at+6,n)
+			at=at+7
+		end
+		local function branch(op,dest)
+			mem.w16(at,op); mem.w8(at+2,1); mem.w32(at+3,dest)
+			at=at+7
+		end
+		local got=0
+		for i=1,#ranks do
+			if v.perks[i] then
+				setByte(0xfa5c,i)
+				branch(0x50,0x3624ff)
+				got=got+1
+			end
+		end
+		setByte(0xfa5c,1)
+		setByte(0xf624,got)
+		branch(2,0x35f186)
+		ui.log('=== ZAMP: level '..v.level..', perks '..got)
+	end
+end
+
+function account.receive(rd)
+	local a=account
+	-- The server arms exactly one continuation when it accepts boarding.
+	-- Let SALVAT show the entire ending before asking for the new loadout.
+	if rd:left()==4 then
+		if a.ready and rd:u32()==a.version then a.extracted=true end
+		return
+	end
+	local continuing=a.claim~=nil
+	a.extracted,a.claim=nil,nil
+	a.version,a.skin,a.saved=rd:u32(),rd:u16(),rd:u8()==1
+	garage.reset(a.version,account.hasGarage())
+	a.x,a.y,a.z=rd:f32(),rd:f32(),rd:f32()
+	a.hp,a.armour,a.active=rd:u16(),rd:u8(),rd:u8()
+	a.vitals,a.satiety,a.fatigue=rd:u8()==1,rd:f32(),rd:f32()
+	a.health,a.limit,a.protection=rd:f32(),rd:f32(),rd:f32()
+	a.money,a.lifetime=rd:u32(),rd:u32()
+	a.guns={}
+	for i=1,13 do a.guns[i]={rd:u8(),rd:u32(),rd:u16()} end
+	a.skills=a.readSkills(rd)
+	a.rescues=rd:u32()
+	local hasPack=rd:u8()==1
+	local pack={}
+	for i=1,6 do pack[i]=rd:u16() end
+	a.pack=hasPack and pack or nil
+	local cached=a.cache(rd)
+	a.journal=journal.read(rd)
+	a.faction=info.auto==0 and rd:u8() or 0
+	a.origin=info.auto==1 and rd:u8() or 0
+	a.style=info.auto==1 and rd:u8() or 0
+	a.voice=info.auto==1 and rd:u16() or 0
+	if info.auto==0 and a.faction==0 then a.saved=false end
+	if not cached or rd.bad then
+		kicked=lang('Не удалось открыть saves/ZAMP.set. Проверьте доступ к файлу.','Cannot open saves/ZAMP.set. Check file permissions.')
+		ui.say(kicked,0xFFFF6060)
+		return
+	end
+	local restart=a.ready or a.reconnect
+	a.reconnect=false
+	a.statsAt=0
+	a.index,a.resume,a.pending,a.ready=1,false,false,false
+	a.confirmed,a.lastStats=false,nil
+	a.restartAt=nil
+	a.page=nil
+	if a.saved and not continuing and account.hasGarage() then a.page='place'
+	else a.pending=true end
+	if continuing then
+		ui.log('=== ZAMP: continuing with rescued equipment')
+	elseif restart then
+		inv.reset()
+		W.setLive(false)
+		a.restartAt=clock()
+		mem.w8(0xBA67A5,1)
+	end
+end
+function account.statsOnly(now,final)
+	local a=account
+	if not a.ready or now<a.statsAt then return end
+	local w=P.writer(760):u32(a.version)
+	a.appendStats(w)
+	local body=w:string()
+	if #body<=4 then return end
+	a.statsAt=now+3000
+	if final then return body end
+	if body~=a.lastStats then
+		net:sendReliable(P.PROFILE,body)
+		a.lastStats=body
+	end
+end
+function account.snapshot(now,final)
+	local a=account
+	if not a.ready then return end
+	if a.extracted or W.dead() or W.extractionState() or not boot.inWorld() then return a.statsOnly(now,final) end
+	if now<a.next then return end
+	local p=mem.playerPed()
+	if p==0 or mem.f32(p+mem.P_HEALTH)<=0 then return end
+	-- Bit 7 means "keep the previous safe spawn" in protocol v4.
+	local slot=math.min(12,mem.u8(p+mem.P_SLOT))
+	local w=P.writer(960):u32(a.version):u8(slot+(W.unsafeSpawn() and 128 or 0))
+	local base=mem.scmBase()
+	if base==0 then return end
+	w:f32(math.min(10000,math.max(0,mem.f32(base+0xc330))))
+	w:f32(math.min(10000,math.max(0,mem.f32(base+0xc334))))
+	w:f32(math.min(2000,math.max(0,mem.f32(p+mem.P_HEALTH))))
+	w:f32(math.min(2000,math.max(0,mem.f32(p+mem.P_MAXHP))))
+	w:f32(math.min(2000,math.max(0,mem.f32(p+mem.P_ARMOUR))))
+	local cash=boot.call('getPlayerMoney',PLAYER_HANDLE)
+	w:u32(cash and math.max(0,math.min(cash,99999999)) or 0xffffffff)
+	local elapsed=mem.i32(base+0xc420)*3600+mem.i32(base+0xc41c)*60+mem.i32(base+0xc418)
+	w:u32((info.auto==0 or info.auto==1) and math.min(315360000,math.max(0,elapsed)) or 0)
+	for slot=0,12 do
+		local b=p+mem.P_WEAPONS+slot*mem.WEAPON_SIZE
+		local id=mem.i32(b)
+		local ammo=math.min(99999,mem.u32(b+12))
+		w:u8(id>=0 and id<=255 and id or 0):u32(ammo):u16(math.min(65535,ammo,mem.u32(b+8)))
+	end
+	a.writeSkills(w,base)
+	local ok,err=pcall(garage.save,net,a.version,base,p,final)
+	if not ok then ui.log('ZAMP: garage save '..tostring(err)) end
+	if now>=a.statsAt then
+		if a.appendStats(w) and account.hasRescue() then journal.write(w,base) end
+		a.statsAt=now+12000
+	end
+	if final then inv.append(w); return w:string() end
+	net:sendReliable(P.PROFILE,w:string())
+	a.next=now+4000
+end
+function account.quit()
+	local ok,body=pcall(account.snapshot,math.huge,true)
+	for _=1,3 do pcall(net.send,net,P.BYE,(ok and body) or '') end
+end
+local function nativeSession(base)
+	return base~=0 and mem.u32(base+0x11382)==0x4a766d
+		and mem.u32(base+0x426bb)==0x4a7674
+end
+
+-- Pass session data to native scripts before the first gameplay frame.
+function account.localize()
+	ui.inventoryLabels()
+	names.localizeMenu(info.auto,i18n.menuEnglish(info.auto))
+	if ui.boardKey then ui.dockLabel(ui.boardKey) end
+	if info.auto==0 then
+		setGxtEntry('ZWHELP',ui.nativeText('~g~W / S~w~   Выбор фракции~n~~b~Пробел~w~   Подтвердить',
+			'~g~W / S~w~   Select faction~n~~b~Space~w~   Confirm'))
+	end
+	if account.hasGarage() then ui.roundLabels(boot.calendarMonth()) end
+	if info.auto==5 then setGxtEntry('ZCRZOBJ',ui.nativeText('Продержитесь до конца волны.','Survive until the end of the wave.')) end
+end
+
+-- On death GTA clears these globals. A login restores the selected point.
+-- Rescue carries equipment to a new location. Death uses the native loadout.
+function account.startRound(base)
+	local a=account
+	if a.escape then a.escape.second,a.escape.nextRound=nil,nil end
+	a.roundWait=nil
+	mem.wi32(base+0xcb0c,0)
+	mem.wi32(base+0xca18,0)
+	if a.skin~=65535 and account.hasRescue() then
+		mem.wi32(base+0xbfe8,a.skin)
+		mem.wi32(base+0xcb04,1)
+		if info.auto==1 then
+			mem.wi32(base+0xcb20,a.origin)
+			mem.wi32(base+0xcb9c,a.voice)
+		end
+	end
+	if a.pending then
+		a.prepareSkills(base)
+		if a.resume then
+			mem.wf32(base+0xf2e4,a.x)
+			mem.wf32(base+0xf2e8,a.y)
+			mem.wf32(base+0xf2ec,a.z)
+			mem.wi32(base+0xcb0c,1)
+		end
+	end
+	local skipFlyover=account.timed() and (a.saved and a.pending or a.escape and a.escapeMS(a.escape)>=3595000)
+	mem.wi32(base+0xca1c,skipFlyover and 57 or 0)
+	if info.auto==1 and a.skin~=65535 then mem.wi32(base+0xca1c,100+a.style) end
+	a.localize()
+	if info.auto==0 and a.faction and a.faction>=1 and a.faction<=4 then
+		mem.wi32(base+0xca1c,60+a.faction)
+	end
+	if info.auto==3 then match.startHold(base,info.map,session.param) end
+	garage.start(base,a)
+	mem.wi32(base+0xcaf8,1)
+	a.startedAt=clock()
+	ui.log('=== ZAMP: entering '..info.mode..(a.pending and a.resume and ' (continue)' or ''))
+end
+
+-- Escape runs one server clock on all clients. Use the same timestamp as
+-- the world clock so reconnects, pauses and a new ped never grant extra time.
+-- SALVAT and 3RD_EXP still own the cutscenes, HUD and end of the round.
+function account.readEscape(rd,initial)
+	local a=account
+	if initial then a.escape=nil end
+	if not account.timed() or rd.bad or rd:left()<12 then return end
+	local stamp,ms,round=rd:u32(),rd:u32(),rd:u32()
+	if rd.bad or ms>3930000 then return end
+	local c=a.escape or {}
+	if c.stamp and (stamp-c.stamp)%4294967296>=2147483648 then return end
+	if c.round and round~=c.round then
+		c.nextRound=a.ready and true or nil
+		c.second,c.warned=nil,nil
+	end
+	c.round,c.stamp,c.ms=round,stamp,ms
+	a.escape=c
+end
+
+function account.escapeMS(c)
+	local delta=(W.serverNow()-c.stamp+2147483648)%4294967296-2147483648
+	return c.ms+math.max(0,math.min(10000,delta))
+end
+
+function account.escapeStep(now,b)
+	local a=account
+	local c=a.escape
+	if not c or not account.timed() or b==0 or not a.ready then return false end
+	local flag=mem.i32(b+0xda08)
+	if c.nextRound then
+		c.nextRound=nil
+		if flag==1 then
+			W.setLive(false)
+			a.restartAt=now
+			mem.w8(0xBA67A5,1)
+			return true
+		end
+	end
+	local ms=math.min(3900000,a.escapeMS(c))
+	local sec=math.floor(ms/1000)
+	if c.second~=sec then
+		-- Once the missiles start the HUD counts down. Keep the pack's
+		-- elapsed minutes, using the native plain number in place of 61/60.
+		if sec>=3600 then
+			local fmt=ffi.cast('char*',b+0xca90)
+			if ffi.string(fmt,6)=='INV186' then ffi.copy(fmt,'INV215',6) end
+		end
+		local m=math.floor(sec/60)
+		local wanted=sec%60
+		-- Let PLD_TME do its routine per-minute work. Only correct drift
+		-- or cross a server minute that the local scene hasn't reached.
+		local cur=mem.i32(b+0xc41c)*60+mem.i32(b+0xc418)
+		if c.second==nil or math.abs(cur-sec)>1 or (cur>=3600)~=(sec>=3600) or sec>=3598 and sec<3600 then
+			mem.wi32(b+0xc41c,m)
+			mem.wi32(b+0xc418,sec==3599 and 58 or wanted)
+		end
+		c.second=sec
+	end
+	if flag==1 then
+		local left=math.max(0,math.floor(3900000-ms))
+		if math.abs(mem.i32(b+0xf96c)-left)>120 or left==0 then mem.wi32(b+0xf96c,left) end
+		if not c.warned then
+			ui.log('=== ZAMP: Escape bombardment, '..left..' ms left')
+			c.warned=true
+		end
+	end
+	return false
+end
+
+function account.step(now,dead)
+	local a=account
+	local base=mem.scmBase()
+	if a.restartAt then
+		if nativeSession(base) and mem.i32(base+0xcaf8)==0 then a.restartAt=nil
+		elseif now-a.restartAt>12000 then
+			kicked=lang('Не удалось начать раунд. Войдите повторно.','Could not start the round. Sign in again.')
+			ui.say(kicked,0xFFFF6060)
+			return
+		else return end
+	end
+	if a.claim then
+		if now-a.claim>15000 then
+			kicked=lang('Не удалось загрузить вещи после спасения. Войдите повторно.','Could not load your gear after rescue. Sign in again.')
+			ui.say(kicked,0xFFFF6060)
+		end
+		return
+	end
+	if boot.mainRunning() and nativeSession(base) then
+		local stage=mem.i32(base+0xcaf8)
+		if a.extracted and stage==0 then
+			a.statsOnly(now)
+			a.extracted,a.ready,a.claim=nil,false,now
+			inv.reset()
+			net:sendReliable(P.PROFILE,P.writer(4):u32(a.version):string())
+			return
+		end
+		if a.page=='place' then
+			if stage==0 then
+				ui.placeLabels()
+				mem.wi32(base+0xcaf8,8)
+			end
+			mem.wi32(base+0xcb0c,a.index-1)
+			return
+		end
+		if (a.pending or a.ready) and (stage==0 or stage==8 or stage==9) then
+			if a.escape and account.timed() then
+				local ms=a.escapeMS(a.escape)
+				-- Do not create another doomed character after the last
+				-- explosions. Leave MAIN at its ordinary pre-spawn gate.
+				if ms>=3900000 or a.ready and ms>=3895000 then
+					if not a.roundWait then ui.log('=== ZAMP: waiting for next Escape round') end
+					a.roundWait=math.max(1,math.ceil((3930000-ms)/1000))
+					return
+				end
+			end
+			a.startRound(base)
+		end
+	end
+	if a.startedAt and base~=0 then
+		if not boot.loading() and not boot.menuOn() then a.startedAt=nil
+		elseif boot.showroom() then a.startedAt=now
+		elseif now-a.startedAt>12000 and not boot.menuOn() and not a.page then
+			ui.log(('ZAMP: loading %s, stage=%d resume=%d panel=%d inventory=%s setup=%d main=%s'):format(
+				info.mode,mem.i32(base+0xcaf8),mem.i32(base+0xcb0c),mem.i32(base+0xca18),
+				tostring(boot.inventoryReady()),mem.i32(base+0xd5ec),tostring(boot.mainRunning())))
+			a.startedAt=nil
+		end
+	end
+	if a.pending and nativeSession(base) and garage.step(base,a,now) then return end
+	if a.perksUntil and now>=a.perksUntil then
+		if base~=0 and info.auto==1 and mem.i32(base+0xe38c)==1 then mem.wi32(base+0xe38c,0) end
+		a.perksUntil=nil
+	end
+	if a.inputUntil and now>=a.inputUntil then
+		if base~=0 and account.hasRescue() then
+			local g=mem.i32(base+0xca1c)
+			if g>=31 and g<=33 or g==46 or g==47 or g>=50 and g<=54 then mem.wi32(base+0xca1c,0) end
+		end
+		a.inputUntil=nil
+	end
+	if dead or a.extracted or W.extractionState() then a.statsOnly(now); return end
+	if a.page or not boot.inWorld() or boot.loading(now/1000) then return end
+	if a.escape and a.escapeStep(now,base) then return end
+	if a.pending then
+		local model=mem.model(mem.playerPed())
+		if a.skin==65535 or not account.hasRescue() then a.skin=model end
+		if not a.confirmed then
+			local w=P.writer(10):u32(a.version):u16(a.skin)
+			if info.auto==0 then
+				a.faction=account.warSide(base)
+				if not a.faction then return end
+				ui.log('=== ZAMP: War faction '..a.faction)
+				w:u8(a.faction)
+			elseif info.auto==1 then
+				a.origin=math.max(0,math.min(10,mem.i32(base+0xcb20)))
+				a.voice=math.max(0,mem.i32(base+0xcb9c))
+				a.style=math.max(0,math.min(2,mem.i32(base+0xc9f0)))
+				w:u8(a.origin):u8(a.style):u16(a.voice)
+				ui.log('=== ZAMP: origin '..a.origin..', style '..a.style..', voice '..a.voice)
+			end
+			net:sendReliable(P.PROFILE,w:string())
+			a.confirmed=true
+			ui.log('=== ZAMP: native model '..model..', saved '..a.skin)
+		end
+		a.pending=false
+		if (a.vitals or a.saved or a.pack) and info.auto~=4 then
+			removeAllCharWeapons(PLAYER_PED)
+			for slot,g in ipairs(a.guns) do
+				if g[1]>0 and weapons.slot(g[1])==slot-1 and weapons.giveLocal(g[1],math.max(1,g[2])) then
+					local addr=mem.playerPed()+mem.P_WEAPONS+(slot-1)*mem.WEAPON_SIZE
+					mem.w32(addr+12,g[2])
+					mem.w32(addr+8,math.min(g[3],g[2]))
+				end
+			end
+			local armed=a.guns[a.active+1]
+			if armed then
+				local p=mem.playerPed()
+				if mem.pedInCar(p)~=0 then seat.holdWeapon(p,armed[1])
+				else pcall(setCurrentCharWeapon,PLAYER_PED,armed[1]) end
+			end
+			local pp=mem.playerPed()
+			if a.limit>0 and a.limit<=2000 then mem.wf32(pp+mem.P_MAXHP,a.limit) end
+			local hp=a.health>0 and a.health or a.hp>0 and a.hp or 100
+			mem.wf32(pp+mem.P_HEALTH,math.min(2000,hp))
+			mem.wf32(pp+mem.P_ARMOUR,math.min(2000,a.protection>0 and a.protection or a.armour))
+			if account.hasGarage() then
+				local base=mem.scmBase()
+				local current=boot.call('getPlayerMoney',PLAYER_HANDLE)
+				if current and a.money<=99999999 then boot.call('givePlayerMoney',PLAYER_HANDLE,a.money-current) end
+				if (info.auto==0 or info.auto==1) and a.lifetime>0 then garage.restoreTime(base,a.lifetime) end
+			end
+			if account.hasRescue() then
+				journal.restore(base,a.journal)
+				mem.wf32(base+0xc330,a.vitals and a.satiety or 600)
+				mem.wf32(base+0xc334,a.vitals and a.fatigue or 0)
+				local v=a.skills
+				if v.level>0 and v.level<=38 and v.target>0 then
+					mem.wi32(base+0xc5dc,v.level)
+					mem.wi32(base+0xc5e0,v.points)
+					mem.wi32(base+0xc5e4,v.xp)
+					mem.wi32(base+0xc5e8,v.target)
+				end
+			end
+		end
+		inv.restore(a.pack,now)
+		a.ready,a.next=true,now+2500
+	end
+	a.snapshot(now)
+end
 local lastHello, helloDelay, lastPing, pingMs = 0, 1000, 0, 0
 local rttEwma, offJumps = nil, 0
 local statusAt = 0
 local pongs = {}
 local inbox = {}
 local pausedInbox = {}
+local pausedTime
 local tmpInbox = {}
 local lastActiveAt, lastActX, lastActY, lastActH = 0, nil, nil, nil
 local AFK_IDLE_MS = 60000
@@ -70,7 +650,7 @@ local stage, stageMsg, mainAt, stallSent = 'start', nil, 0, false
 
 local function loadSession()
 	local s
-	local ok, t = pcall(dofile, getWorkingDirectory() .. '\\zamp\\session.lua')
+	local ok, t = pcall(require, 'zamp.session')
 	if ok and type(t) == 'table' then s = t end
 	local env = os.getenv
 	if env('ZAMP_HOST') then
@@ -79,7 +659,8 @@ local function loadSession()
 	end
 	if s then
 		s.port = tonumber(env('ZAMP_PORT') or s.port) or 7777
-		s.nick = env('ZAMP_NICK') or s.nick or 'Survivor'
+		s.nick = env('ZAMP_NICK') or s.nick
+		if not s.nick or s.nick=='' then return nil end
 	end
 	if s and not s.host then return nil end
 	return s
@@ -99,42 +680,17 @@ local function takeShot()
 	if not ok then ui.log('снимок: ' .. tostring(err)) end
 end
 
--- remote Lua console for development (server: lua <id|all> <code>)
-local function devRun(rd)
-	local req, code = rd:u32(), rd:str16()
-	local out = {}
-	local oldPrint = print
-	print = function(...)
-		local t = {}
-		for i = 1, select('#', ...) do t[#t + 1] = tostring((select(i, ...))) end
-		out[#out + 1] = table.concat(t, '\t')
-	end
-	local fn, err = loadstring('return ' .. code, 'dev')
-	if not fn then fn, err = loadstring(code, 'dev') end
-	if fn then
-		setfenv(fn, setmetatable({W = W, mem = mem, P = P, boot = boot, ui = ui, net = net, ffi = ffi, state = state, rules = rules, group = group, seat = seat,
-			inv = inv, bit = require 'bit', shot = shot}, {__index = _G}))
-		local res = {pcall(fn)}
-		if not res[1] then
-			out[#out + 1] = 'ошибка: ' .. tostring(res[2])
-		else
-			for i = 2, #res do out[#out + 1] = tostring(res[i]) end
-		end
-	else
-		out[#out + 1] = 'синтаксис: ' .. tostring(err)
-	end
-	print = oldPrint
-	local text = table.concat(out, '\n')
-	if text == '' then text = 'ok' end
-	for i = 1, #text, 900 do
-		net:sendReliable(P.DEVOUT, P.writer(1000):u32(req):str16(text:sub(i, i + 899)):string())
-	end
-end
-
 -- The game runs the map and mode number the launcher started it for
 -- (session.lua). When the server runs others, restart through the launcher.
 local relaunchAt
-local function checkMode(mode, map, auto, now)
+local function checkMode(mode, map, auto, now, restart)
+	if restart then
+		-- Keep the old scripts and profile schema together through the
+		-- final save, including a restart on a different Hold base.
+		relaunchAt = now + 5000
+		ui.say(i18n.t('relaunch_soon',mode,map),0xFFFFD060)
+		return
+	end
 	boot.map = map
 	W.setMode(mode)
 	if not session.map then
@@ -150,7 +706,7 @@ end
 
 local function relaunch()
 	relaunchAt = nil
-	local ok, err = boot.relaunch(session.host, session.port)
+	local ok, err = boot.relaunch(session.host, session.port, session.nick)
 	if not ok then
 		ui.log('перезапуск: ' .. tostring(err))
 		kicked = i18n.t('relaunch_fail')
@@ -170,23 +726,27 @@ local function onWelcome(rd, now)
 	info.color = rd:u32()
 	info.nick = rd:str()
 	local day, month, wday = rd:u8(), rd:u8(), rd:u8()
+	W.rescueSeconds=math.max(60,math.min(480,rd:u16()))
 	if rd.bad then day = nil end
 	helloDelay = 1000
 	-- Ignore duplicate WELCOME replies from in-flight HELLO packets.
 	if welcomed and id == W.myId() then
+		account.readEscape(rd,false)
 		boot.setClock(weather, hour, minute, day, month, wday)
 		return
 	end
 	pcall(names.setNick, info.nick)
 	W.setId(id)
-	match.connected(id)
+	match.connected(id,info.auto==4 and rd:u8() or nil)
 	W.setOffset(serverNow - now)
+	account.readEscape(rd,true)
 	pongs, lastPing, rttEwma, offJumps = {}, 0, nil, 0
 	if net and net.setRtt then net:setRtt(0) end
 	boot.setClock(weather, hour, minute, day, month, wday)
-	boot.connected(now / 1000)
+	boot.connected(info.auto)
 	inv.connected()
 	welcomed = true
+	account.hello=nil
 	ui.say(i18n.t('connected', info.host, info.nick, id), 0xFF80FF80)
 end
 
@@ -327,6 +887,14 @@ local function tickMapTp()
 	if not gz and tp.tries < 18 then
 		if tp.tries == 6 or tp.tries == 12 then pcall(loadScene, wx, wy, 30.0) end
 		return
+	end
+	-- GTA's ground ray can return the seabed. Use the water surface
+	-- when it is above the ground but keep dry land below sea level.
+	if not gz or gz<0 then
+		local ok,water,level=pcall(getWaterHeightAtCoords,wx,wy,0)
+		if ok and type(water)=='number' then level,water=water,true end
+		if ok and water and type(level)=='number' and level>(gz or -100) then gz=level
+		elseif gz and gz< -20 then gz=0 end
 	end
 	local finalZ = (gz or 20.0) + (tp.car and 1.3 or 1.1)
 	if tp.car and doesVehicleExist(tp.car) then
@@ -506,11 +1074,9 @@ local function onSpawn(rd)
 	end
 	local teamBits = math.floor(flags / 4) % 4
 	if teamBits ~= 0 then
-		local base = mem.scmBase()
-		local cur = mem.i32(base + 50292)
-		local want = teamBits == 1 and 0 or (teamBits == 2 and 1 or (cur == 0 and 1 or 0))
-		mem.wi32(base + 50292, want)
-		mem.wi32(base + 52968, want == 0 and 1 or 0)
+		if info.auto~=4 or rd.bad then return end
+		local want = teamBits == 1 and 0 or 1
+		match.setTeam(x)
 		ui.say(i18n.t('versus_team', want == 0 and i18n.t('team_surv') or i18n.t('team_inf')), 0xFFFFD060)
 		return
 	end
@@ -565,9 +1131,9 @@ local function dispatch(typ, payload, now)
 		local weather, hour, minute = rd:u16(), rd:u8(), rd:u8()
 		local day, month, wday = rd:u8(), rd:u8(), rd:u8()
 		if rd.bad then day = nil end
+		account.readEscape(rd,false)
 		boot.setClock(weather, hour, minute, day, month, wday)
 	elseif typ == P.SPAWN then onSpawn(rd)
-	elseif typ == P.DEV then devRun(rd)
 	elseif typ == P.KICK then
 		kicked = rd:str16()
 		ui.say(i18n.t('disconnected', kicked), 0xFFFF6060)
@@ -575,20 +1141,28 @@ local function dispatch(typ, payload, now)
 	elseif typ == P.STATEDEF then state.onDef(rd, now)
 	elseif typ == P.TWIN then W.onTwin(rd)
 	elseif typ == P.GROUP then group.onGroup(rd)
+	elseif typ == P.MEET then group.onMeet(rd)
 	elseif typ == P.CAMP then W.onCamp(rd)
+	elseif typ == P.PARTY then garage.receive(rd)
+	elseif typ == P.PROFILE then account.receive(rd)
 	elseif typ == P.INV then inv.onInv(rd)
-	elseif typ == P.GIVE then inv.onGive(rd)
-	elseif typ == P.MATCH then match.onMatch(rd, now)
+	elseif typ == P.GIVE then inv.onGive(rd,W.myId())
+	elseif typ == P.MATCH then
+		if not relaunchAt then match.onMatch(rd, now) end
 	elseif typ == P.AFK then
 		local id, afk, since = rd:u16(), rd:u8(), rd:u32()
 		if not rd.bad and W.setAfk then W.setAfk(id, afk ~= 0, since) end
 	elseif typ == P.MODE then
-		info.mode, info.map, info.auto = rd:str(), rd:str(), rd:u8()
-		checkMode(info.mode, info.map, info.auto, now)
+		local mode,map,kind = rd:str(),rd:str(),rd:u8()
+		if not rd.bad then checkMode(mode,map,kind,now,true) end
 	end
 end
 
 local function pump(now)
+	if pausedTime then
+		pcall(dispatch,P.TIME,pausedTime,now)
+		pausedTime=nil
+	end
 	if #pausedInbox > 0 then
 		for i = 1, #pausedInbox do
 			local m = pausedInbox[i]
@@ -614,16 +1188,96 @@ local function ping(now, pausedFlag)
 	local flags = 0
 	if pausedFlag or boot.menuOn() then flags = flags + 1 end
 	if lastActiveAt > 0 and now - lastActiveAt > AFK_IDLE_MS then flags = flags + 2 end
-	if W.live and not W.dead() and flags == 0 then flags = 4 + W.specialSlots() * 8 end
+	if W.live and not W.dead() and flags % 2 == 0 then flags = flags + 4 + W.specialSlots() * 8 end
 	net:send(P.PING, P.writer(8):u32(math.floor(now) % 4294967296):u16(pingMs):u8(flags):u8(0x80):string())
+end
+
+-- Keep brief key taps between two game updates. Continuous input, bindings
+-- and panel navigation are still handled by GTA and the stock scripts.
+local bit=require 'bit'
+local panelPad = {[87]={1,-128},[83]={1,128},[38]={1,-128},[40]={1,128},
+	[37]={0,-128},[39]={0,128},[32]={16,255},[13]={15,255}}
+local function panelEvent(msg,key,flags)
+	if msg==wm.WM_KILLFOCUS then account.tap=nil; account.passengerAt=nil; return end
+	if msg~=wm.WM_KEYDOWN and msg~=wm.WM_KEYUP then return end
+	if not welcomed or ui.typing() or gunmenu.isOpen() or boot.menuOn() or not windowFocused() then
+		account.tap=nil; return
+	end
+	if msg==wm.WM_KEYUP then
+		if account.tap and account.tap.key==key then account.tap.released=true end
+		return
+	end
+	if bit.band(flags or 0,0x40000000)~=0 then return end
+	-- Keep even a G tap that starts and ends between two game frames.
+	if key==vk.VK_G and W.live and not ui.panelOpen() and not boot.showroom() then
+		account.passengerAt=clock()
+		return
+	end
+	local b=mem.scmBase()
+	if b==0 or not account.hasGarage() then return end
+	if boot.showroom() and key>=49 and key<=53 then
+		local gate=mem.i32(b+0xca1c)
+		if gate==90 or (gate==80 and key<=51) then
+			mem.wi32(b+0xca1c,gate+key-48)
+			return
+		end
+	end
+	local answer=key==89 or key==78
+	local pad=panelPad[key]
+	if boot.showroom() and (key==16 or key==160) then pad={14,255} end
+	if ((boot.showroom() or mem.i32(b+0xd154)==1) and (pad or answer))
+		or (answer and W.live and ui.helpVisible) then
+		account.tap={key=key,pad=pad or {key==89 and 11 or 10,255},at=clock()}
+	elseif account.hasRescue() and W.live and boot.inventoryReady() and mem.i32(b+0xd154)==0 then
+		local gate=key==76 and 47 or key==mem.i32(b+0xcfc0) and 33 or key==mem.i32(b+0xcfe0) and 31 or key==mem.i32(b+0xcfe4) and 32
+		if key==80 and info.auto==1 then
+			account.tap={key=key,perks=true,at=clock()}
+		elseif key==mem.i32(b+0xcad8) then
+			account.tap={key=key,use=true,at=clock()}
+		elseif gate then account.tap={key=key,gate=gate,at=clock()} end
+	end
+end
+
+local function panelStep(now)
+	local tap=account.tap
+	account.tap=nil
+	if not tap or not tap.released or now-tap.at>140 or ui.typing() or account.page
+		or boot.menuOn() or not windowFocused() then return end
+	local b=mem.scmBase()
+	if b==0 then return end
+	if tap.perks and W.live and info.auto==1 and not ui.panelOpen() and mem.i32(b+0xe38c)==0 then
+		mem.wi32(b+0xe38c,1)
+		account.perksUntil=now+180
+		return
+	end
+	if tap.use and W.live and not ui.panelOpen() then
+		local _,boarding=W.extractionState()
+		local slot=not boarding and garage.nearCompanion(b)
+		if boarding then tap.gate=46 elseif slot then tap.gate=50+slot end
+	end
+	if tap.pad and (boot.showroom() or mem.i32(b+0xd154)==1 or ((tap.key==89 or tap.key==78) and W.live and ui.helpVisible)) then
+		setGameKeyState(tap.pad[1],tap.pad[2])
+	elseif tap.gate and W.live and boot.inventoryReady() and mem.i32(b+0xd154)==0 and mem.i32(b+0xca1c)==0 then
+		mem.wi32(b+0xca1c,tap.gate)
+		account.inputUntil=now+180
+	end
 end
 
 function onWindowMessage(msg, wparam, lparam)
 	if not net then return end
+	if account.page and not kicked then
+		if boot.menuOn() and (wparam==27 or wparam==13) then return end
+		account.input(msg,wparam)
+		return
+	end
 	if msg == wm.WM_KEYDOWN or msg == wm.WM_CHAR or msg == wm.WM_LBUTTONDOWN or msg == wm.WM_RBUTTONDOWN then
 		lastActiveAt = clock()
 	end
-	local allowOpen = not boot.menuOn() and not kicked
+	if not kicked and boot.showroom() and windowFocused() and (msg==wm.WM_KEYDOWN or msg==wm.WM_CHAR or msg==wm.WM_KEYUP) then
+		garage.nameKey(wm,msg,wparam)
+	end
+	if not kicked then panelEvent(msg,wparam,lparam) end
+	local allowOpen = not gunmenu.isOpen() and not boot.menuOn() and not kicked and not boot.showroom() and not ui.panelOpen()
 	local line = ui.onWindowMessage(msg, wparam, lparam, wm, vk, allowOpen)
 	if line and line ~= '' then
 		local cmd, arg = line:match('^%s*(/%S+)%s*(.-)%s*$')
@@ -631,16 +1285,21 @@ function onWindowMessage(msg, wparam, lparam)
 		if lcmd == '/q' or lcmd == '/quit' then
 			ui.close()
 			if net then
-				for _ = 1, 3 do pcall(net.send, net, P.BYE, '') end
+				account.quit()
 				pcall(net.service, net)
 				pcall(net.close, net)
 			end
 			ffi.C.ExitProcess(0)
 			return
+		elseif lcmd=='/rescue' then
+			if account.hasRescue() then W.rescueSite(info.map,info.auto==1)
+			else ui.say(lang('В этом режиме нет спасения.','Rescue is unavailable in this mode.'),0xFFFFD060) end
+			return
 		elseif lcmd == '/language' or lcmd == '/lang' then
 			if arg == '' then
 				ui.say(i18n.t('lang_now'), 0xFFFFD060)
 			elseif i18n.set(arg) then
+				if welcomed then account.localize() end
 				ui.say(i18n.t('lang_set'), 0xFF80FF80)
 				if welcomed then
 					net:sendReliable(P.CHAT, P.writer(64):str16('/language ' .. i18n.get()):string())
@@ -652,25 +1311,43 @@ function onWindowMessage(msg, wparam, lparam)
 			net:sendReliable(P.CHAT, P.writer(512):str16(line):string())
 		end
 	end
-	if welcomed and not ui.typing() then
+	if welcomed and not kicked and not ui.typing() and not boot.menuOn() and windowFocused() then
 		if gunmenu.isOpen() then
-			local ok, err = pcall(gunmenu.onWindowMessage, msg, wparam, wm, vk)
+			local ok, err = pcall(gunmenu.onWindowMessage, msg, wparam, wm, vk, lparam)
 			if not ok then ui.log('оружие: ' .. tostring(err)) end
 		else
-			local ok, err = pcall(inv.onWindowMessage, msg, wparam, wm, vk, clock())
+			local ok, err = pcall(inv.onWindowMessage, msg, wparam, lparam, wm, vk, clock())
 			if not ok then ui.log('инвентарь: ' .. tostring(err)) end
 		end
 	end
 end
 
 -- Runs every presented frame, also while the game is paused or minimised.
+-- Some full-screen setups suspend both main and Present on Alt-Tab. Once
+-- the server's ten-minute silent AFK lease is over, queued traffic belongs
+-- to the old session. Do not refresh its heartbeat or simulate a local life.
+function account.expired(now)
+	return welcomed and lastPing>0 and mainAt>0 and now-math.max(lastPing,mainAt)>601000
+end
+
 function onD3DPresent()
 	ui.ready = true
 	if shotPath then pcall(takeShot) end
 	if not net or kicked then return end
+	if account.page then
+		if boot.menuOn() then ui.drawHint(lang('Нажмите Esc, чтобы продолжить вход','Press Esc to continue signing in'))
+		else account.draw() end
+		if not welcomed then return end
+	end
 	local now = clock()
+	if account.expired(now) then return end
 	local okM, menuOn = pcall(boot.menuOn)
 	local focused = windowFocused()
+	if not focused or menuOn then
+		-- An intentional pause stops main(). Don't report its first
+		-- resumed frame as a script stall to the server.
+		stallSent=true
+	end
 	if ui.typing() and ((okM and menuOn) or not focused) then
 		ui.close()
 		pcall(keys.step, now, false)
@@ -680,8 +1357,6 @@ function onD3DPresent()
 		stallSent = true
 		local text = 'main loop stalled at ' .. stage .. (stage == 'msg' and (' ' .. tostring(stageMsg)) or '') .. ' / ' .. W.where()
 		ui.log(text)
-		net:sendReliable(P.DEVOUT, P.writer(300):u32(0):str16(text):string())
-		net:service()
 	end
 	if welcomed then
 		pcall(boot.applyClock)
@@ -692,7 +1367,7 @@ function onD3DPresent()
 		end
 		-- While paused (Alt-Tab or Esc menu), main() stops running: keep ACKing
 		-- reliable messages and buffering them for main(), dropping transient
-		-- unreliable packets (SYNC/TIME/GROUP/shots/explosions/throws).
+		-- unreliable packets. Keep the latest clock and all membership changes.
 		if paused and mainAt > 0 and now - mainAt > 500 then
 			for k = #tmpInbox, 1, -1 do tmpInbox[k] = nil end
 			net:poll(tmpInbox)
@@ -701,7 +1376,9 @@ function onD3DPresent()
 				local t = m[1]
 				if t == P.PONG then
 					pcall(onPong, P.reader(m[2]), now)
-				elseif t ~= P.SYNC and t ~= P.TIME and t ~= P.GROUP then
+				elseif t == P.TIME then
+					pausedTime=m[2]
+				elseif t ~= P.SYNC and (t ~= P.GROUP or m[3]) then
 					local transient = false
 					if t == P.EVENT and #m[2] >= 3 then
 						local ev = m[2]:byte(3)
@@ -741,7 +1418,7 @@ function onScriptTerminate(s, quit)
 		pcall(match.reset)
 	end
 	if s == thisScript() and net then
-		for _ = 1, 3 do net:send(P.BYE, '') end
+		account.quit()
 		W.reset()
 		net:close()
 	end
@@ -763,6 +1440,11 @@ end
 -- The server stopped answering: it restarted or dropped us. Start a new
 -- session from a new socket; the server replaces our silent old one.
 local function reconnect()
+	account.roundWait=nil
+	account.reconnect=account.ready or account.claim~=nil or account.reconnect
+	account.claim,account.extracted=nil,nil
+	account.page,account.hello,account.ready='password',nil,false
+	account.busy,account.signup,account.pass,account.error,account.first=false,false,'',nil,nil
 	ui.say(i18n.t('reconnecting'), 0xFFFF6060)
 	ui.log('переподключение')
 	W.reset()
@@ -776,6 +1458,7 @@ local function reconnect()
 	welcomed, lastHello, helloDelay = false, 0, 1000
 	isRcon, pendingMapTp = false, nil
 	pongs, lastPing, pingMs, rttEwma, offJumps = {}, 0, 0, nil, 0
+	pausedTime=nil
 	for k = #pausedInbox, 1, -1 do pausedInbox[k] = nil end
 	lastActiveAt, lastActX, lastActY, lastActH = 0, nil, nil, nil
 	statusAt, relaunchAt = 0, nil
@@ -804,7 +1487,7 @@ function main()
 	if err then ui.log('строки списка отряда не стоят: ' .. err) end
 	rules.install()
 	openNet()
-	local hello = P.writer(72):str(session.nick, 48):u16(P.PROTO):str(i18n.get(), 8):string()
+	account.dll=ffi.load(getGameDirectory()..'\\zamp.dll')
 	local okA3, a3d = pcall(require, 'zamp.audio3d')
 	local hbFn = okA3 and type(a3d) == 'table' and a3d.heartbeat or nil
 	local wasMainRunning = false
@@ -813,6 +1496,7 @@ function main()
 		wait(0)
 		if hbFn then hbFn() end
 		local now = clock()
+		if not kicked and account.expired(now) then reconnect() end
 		if mainAt > 0 and now - mainAt > 500 then
 			lastActiveAt = now
 			if net then
@@ -827,12 +1511,14 @@ function main()
 		if ui.typing() and (boot.menuOn() or not windowFocused()) then
 			ui.close()
 		end
-		if gunmenu.isOpen() and (boot.menuOn() or not windowFocused()) then
+		if gunmenu.isOpen() and (boot.menuOn() or not windowFocused() or not W.live) then
 			gunmenu.close()
 		end
 		pcall(ui.holdCamera)
 		pcall(tickMapTp)
-		pcall(keys.step, now, ui.typing())
+		pcall(keys.step, now, gunmenu.isOpen() or ui.typing() or (account.page~=nil and not boot.menuOn()))
+		if boot.showroom() then garage.nameSlot() end
+		if account.tap then pcall(panelStep,now) end
 		local pp = mem.playerPed()
 		if pp ~= 0 then
 			PLAYER_PED = mem.handleOf(mem.PED_POOL, mem.PED_SIZE, pp) or PLAYER_PED
@@ -846,22 +1532,24 @@ function main()
 			end
 		end
 		if kicked then
+			ui.pinned=true
 			ui.drawChat()
 		else
-			if not welcomed and (lastHello == 0 or now - lastHello >= helloDelay) then
+			if account.hello and not welcomed and (lastHello == 0 or now - lastHello >= helloDelay) then
 				local first = lastHello == 0
 				lastHello = now
-				net:send(P.HELLO, hello)
+				net:send(P.HELLO, account.hello)
 				if not first then helloDelay = math.min(helloDelay * 2, 4000) end
 			end
 			if welcomed then
+				boot.pollScripts()
 				local mainOn = boot.mainRunning()
 				if mainOn and not wasMainRunning then
 					pcall(W.onWorldRestart)
 					pcall(match.onWorldRestart)
 				end
 				wasMainRunning = mainOn
-				W.setLive(boot.inWorld() and not W.dead() and not boot.loading(now / 1000))
+				W.setLive(account.ready and boot.inWorld() and not W.dead() and not boot.loading(now / 1000))
 			end
 			stage = 'pump'
 			pump(now)
@@ -870,46 +1558,52 @@ function main()
 				stage = 'reconnect'
 				reconnect()
 			end
-			if welcomed then
+			if welcomed and not relaunchAt then
 				stage = 'boot'
-				boot.step(now / 1000)
+				if not account.page then boot.step(now / 1000) end
 				pcall(boot.applyClock)
 				fixes.step(now)
 				pcall(rules.step, now)
 				local pingEvery = #pongs < 4 and 250 or 1000
 				if now - lastPing > pingEvery then ping(now) end
-				local inWorld = boot.inWorld()
 				local dead = W.dead()
+				if account.ready and account.hasRescue() then pcall(W.watchEscape) end
+				account.step(now,dead)
+				local inWorld = account.ready and boot.inWorld()
 				local loading = boot.loading(now / 1000)
 				pcall(W.updateSpawnShield, now, inWorld, loading, dead)
 				stage = 'state'
 				local ok, err = pcall(state.step, now, inWorld, dead)
 				if not ok then ui.log('мир: ' .. tostring(err)) end
-				ok, err = pcall(match.step, now, inWorld, dead, loading)
+				ok, err = pcall(match.step, now, inWorld, dead, loading, info.auto)
 				if not ok then ui.log('матч: ' .. tostring(err)) end
 				stage = 'world'
 				if inWorld then
 					W.frame(now)
 					pcall(names.step, W.players, W.ents)
 				end
-				ok, err = pcall(group.step, W.players, W.ents, inWorld)
+				ok, err = pcall(group.step, W.players, W.ents, inWorld and not loading and not dead, W.serverNow(),
+					account.ready and account.hasRescue() and net)
 				if not ok then ui.log('группа: ' .. tostring(err)) end
-				ok, err = pcall(inv.step, now, inWorld and boot.inventoryReady() and not dead and not loading, W.ents)
+				ok, err = pcall(inv.step, now, inWorld and boot.inventoryReady() and not dead and not loading, W.ents,
+					account.hasRescue() and not gunmenu.isOpen() and not boot.menuOn() and windowFocused())
 				if not ok then ui.log('инвентарь: ' .. tostring(err)) end
 			end
 			stage = 'service'
 			net:service()
 			stage = 'draw'
-			if boot.loading(now / 1000) then pcall(ui.drawCurtain) end
-			if welcomed then
+			if not account.page and not boot.showroom() and (boot.loading(now / 1000) or account.pending) then pcall(ui.drawCurtain,account.roundWait) end
+			if welcomed and not account.page then
 				if boot.inWorld() then
+					ui.helpVisible=boot.call('isHelpMessageBeingDisplayed')
 					pcall(fixes.trimAudio)
 					pcall(ui.drawTags, W.players, W.ents, W.serverNow(), info.mode)
 					pcall(seat.frame, info.map, windowFocused() and not ui.typing() and not boot.menuOn())
 					local ok, err = pcall(group.drawSquad, W.players)
 					if ok == false then ui.log('отряд: ' .. tostring(err)) end
 					pcall(inv.draw)
-					pcall(gunmenu.draw)
+					local shown,reason=pcall(gunmenu.draw)
+					if not shown then gunmenu.close(); ui.log('Оружие: '..tostring(reason)) end
 					pcall(tickSpec)
 				end
 				scripttext.flush()
@@ -926,11 +1620,13 @@ function main()
 						net:send(P.STATUS, w:string())
 					end
 				end
-				pcall(ui.drawStatus, string.format('ZAMP %s  id %d  ping %d  ents %d/%d',
-					info.mode or '', W.myId(), pingMs, W.stats.mine, W.stats.copies))
+
 			end
-			pcall(ui.drawChat)
-			if welcomed and boot.inWorld() and not ui.typing() and not boot.menuOn() and wasKeyPressed(vk.VK_G) then
+			if not account.page and not boot.showroom() then pcall(ui.drawChat) end
+			local g=account.passengerAt
+			account.passengerAt=nil
+			if g and now-g<250 and welcomed and W.live and not account.page and boot.inWorld()
+				and not ui.typing() and not ui.panelOpen() and not boot.menuOn() and windowFocused() then
 				local ok, err = pcall(seat.enter, function(text) ui.say(text, 0xFFFFC060) end)
 				if not ok then ui.log('G: ' .. tostring(err)) end
 			end

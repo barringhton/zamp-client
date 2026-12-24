@@ -250,7 +250,7 @@ function Net:poll(out)
 						self:observe(seq)
 						self.needAck = true
 						if d == 0 then
-							out[#out + 1] = {t, payload:sub(3)}
+							out[#out + 1] = {t, payload:sub(3), true}
 							self.inR = (self.inR + 1) % 65536
 							while self.held[self.inR] do
 								out[#out + 1] = self.held[self.inR]
@@ -258,7 +258,7 @@ function Net:poll(out)
 								self.inR = (self.inR + 1) % 65536
 							end
 						elseif d > 0 and not self.held[r] then
-							self.held[r] = {t, payload:sub(3)}
+							self.held[r] = {t, payload:sub(3), true}
 						end
 					end
 				else

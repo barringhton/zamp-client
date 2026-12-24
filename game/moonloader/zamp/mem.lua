@@ -28,6 +28,15 @@ function M.wi32(a, v) ffi.cast(i32p, a)[0] = v end
 function M.wf32(a, v) ffi.cast(f32p, a)[0] = v end
 function M.fp(a) return ffi.cast(f32p, a) end
 
+-- CVehicle::m_pCustomCarPlate points to a RenderWare texture named
+-- with the generated plate text. Read only the fixed eight-character field.
+function M.carPlate(p)
+	local texture = M.u32(p + 0x588)
+	if texture < 0x10000 or texture > 0xffffffe0 then return '' end
+	local plate = ffi.string(ffi.cast('const char*', texture + 16), 8):match('^[^%z]*')
+	return plate:match('^[%w_ %-]+$') or ''
+end
+
 -- Pools: CPool { T* objects; u8* flags; i32 size; i32 firstFree; }
 M.PED_POOL, M.VEH_POOL, M.OBJ_POOL = 0xB74490, 0xB74494, 0xB7449C
 M.PED_SIZE, M.VEH_SIZE, M.OBJ_SIZE = 0x7C4, 0xA18, 0x19C

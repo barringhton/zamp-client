@@ -7,6 +7,7 @@
 -- array, so its address is read from GetActualBlipArrayIndex.
 
 local ffi = require 'ffi'
+local proto = require 'zamp.proto'
 local mem = require 'zamp.mem'
 local names = require 'zamp.names'
 local scripttext = require 'zamp.scripttext'
@@ -194,9 +195,23 @@ function M.scanEntityBlips(carsOut, pedsOut)
 	end
 end
 
+local fragments,lastSnapshot
 function M.onGroup(rd)
 	local count = rd:u8()
-	if rd.bad then return end
+	if count==255 then
+		local seq,idx,n=rd:u32(),rd:u8(),rd:u8()
+		if rd.bad or n<2 or n>12 or idx>=n or rd:left()>1179 then return end
+		if fragments and seq~=fragments.seq and (seq-fragments.seq)%4294967296>=2147483648 then return end
+		if not fragments or fragments.seq~=seq then fragments={seq=seq,n=n,got=0} end
+		if n~=fragments.n or fragments[idx+1] then return end
+		fragments[idx+1]=rd:bytes(rd:left())
+		fragments.got=fragments.got+1
+		if fragments.got<n then return end
+		rd=proto.reader(table.concat(fragments))
+		count=rd:u8()
+	end
+	fragments=nil
+	if rd.bad or count>64 or rd:left()<4 then return end
 	local seen, order = {}, {}
 	for _ = 1, count do
 		local id = rd:u16()
@@ -204,36 +219,41 @@ function M.onGroup(rd)
 		local hp, flags = rd:u16(), rd:u8()
 		local ar, pct, tier = rd:u8(), rd:u16(), rd:u8()
 		if rd.bad then return end
-		local m = M.members[id] or {}
+		if seen[id] or not validCoord(x,y,z) then return end
+		local m = {}
 		m.x, m.y, m.z = x, y, z
 		m.hp, m.flags = hp, flags
 		m.ar, m.pct, m.tier = ar, pct, tier
 		m.squad = nil
-		M.members[id] = m
-		seen[id] = true
+		seen[id] = m
 		order[#order + 1] = id
 	end
 	if rd:left() > 0 then
 		for _, id in ipairs(order) do
-			if rd:left() < 1 then break end
+			if rd:left() < 1 then return end
 			local sn = rd:u8()
+			if sn>8 then return end
 			local sq = {}
 			for _ = 1, math.min(sn, 8) do
 				local skey, spct, stier = rd:str(), rd:u16(), rd:u8()
-				if rd.bad then break end
-				if skey and #skey > 0 then
+				if rd.bad then return end
+				if skey and #skey<=8 and skey:match('^[%w_]+$') then
 					sq[#sq + 1] = {key = skey, pct = spct, tier = stier}
+				elseif skey and #skey<=17 and skey:match('^![^%c~]+$') then
+					sq[#sq+1]={key=string.format('ZQ%X_%d',id,#sq),name=skey:sub(2),pct=spct,tier=stier}
 				end
 			end
-			if M.members[id] then M.members[id].squad = sq end
+			seen[id].squad = sq
 		end
 	end
+	local seq=rd:u32()
+	if rd.bad or rd:left()~=0 then return end
+	if lastSnapshot and (seq==lastSnapshot or (seq-lastSnapshot)%4294967296>=2147483648) then return end
+	lastSnapshot=seq
 	for id, m in pairs(M.members) do
-		if not seen[id] then
-			drop(m)
-			M.members[id] = nil
-		end
+		if seen[id] then seen[id].blip=m.blip else drop(m) end
 	end
+	M.members=seen
 end
 
 local function rgba(color, dead)
@@ -241,10 +261,45 @@ local function rgba(color, dead)
 	return (color % 0x1000000) * 256 + 0xFF
 end
 
+-- The personal waypoint stays in place. The group has just one
+-- temporary meeting point, refreshed or replaced by each FM message.
+local meeting
+function M.onMeet(rd)
+	local x,y,z,expires=rd:f32(),rd:f32(),rd:f32(),rd:u32()
+	if rd.bad or not validCoord(x,y,z) then return end
+	meeting={x=x,y=y,z=z,expires=expires,blip=meeting and meeting.blip}
+end
+
+local function radioStep(ready,serverNow,net)
+	local grouped=next(M.members)~=nil
+	if meeting then
+		local left=(meeting.expires-serverNow+2147483648)%4294967296-2147483648
+		if not grouped or left<=0 then
+			drop(meeting)
+			meeting=nil
+		elseif ready then
+			meeting.blip=M.moveBlip(meeting.blip,meeting.x,meeting.y,meeting.z,0xFFCE33FF,5)
+		else drop(meeting) end
+	end
+	if not ready or not net then return end
+	local b=mem.scmBase()
+	if b==0 then return end
+	local panel=mem.i32(b+0xca18)
+	if panel==0 and grouped then mem.wi32(b+0xca18,49)
+	elseif panel==49 and not grouped then mem.wi32(b+0xca18,0) end
+	if mem.i32(b+0xca1c)==48 then
+		mem.wi32(b+0xca1c,0)
+		local x,y=M.getTargetBlip()
+		local payload=x and proto.writer(8):f32(x):f32(y):string() or ''
+		net:sendReliable(proto.MEET,payload)
+	end
+end
+
 -- Every frame: a streamed member is where its copy ped is, a far one where
 -- the server last saw it.
-function M.step(players, ents, inWorld)
+function M.step(players, ents, inWorld, serverNow, net)
 	local ready = inWorld and mem.playerPed() ~= 0
+	radioStep(ready,serverNow,net)
 	for id, m in pairs(M.members) do
 		if not ready then
 			drop(m)
@@ -253,7 +308,12 @@ function M.step(players, ents, inWorld)
 			local r = ents[id]
 			if r and r.ptr and r.ptr ~= 0 and r.made and r.kind == 1 and r.handle
 				and mem.fromHandle(mem.PED_POOL, mem.PED_SIZE, r.handle) == r.ptr then
-				x, y, z = mem.pos(r.ptr)
+				local px,py,pz = mem.pos(r.ptr)
+				-- Smooth small differences, but never pin a blip to a stale
+				-- ped left behind when the game was out of focus.
+				if validCoord(px,py,pz) and (px-x)^2+(py-y)^2+(pz-z)^2<15^2 then
+					x,y,z=px,py,pz
+				end
 			end
 			if not validCoord(x, y, z) then
 				drop(m)
@@ -365,7 +425,7 @@ local function queue(template, x, y, rgb, key, number)
 	mem.w8(e + 10, rgb[3])
 	mem.wf32(e + 0x2C, x)
 	mem.wf32(e + 0x30, y)
-	if key then
+	if key and #key<=8 then
 		ffi.fill(ffi.cast('void*', e + 0x34), 8)
 		ffi.copy(ffi.cast('void*', e + 0x34), key, #key)
 	end
@@ -421,7 +481,11 @@ function M.drawSquad(players)
 		if not dead and m.squad and #m.squad > 0 then
 			for _, sq in ipairs(m.squad) do
 				local skey = sq.key
-				if skey and #skey > 0 then
+				if sq.name and #skey<=8 and shownKeys[skey]~=sq.name then
+					setGxtEntry(skey,sq.name)
+					shownKeys[skey]=sq.name
+				end
+				if skey and #skey > 0 and #skey<=8 then
 					local sw = getStringWidth(skey)
 					if sw and sw > 0 then
 						y = y + 10
@@ -437,6 +501,8 @@ function M.drawSquad(players)
 end
 
 function M.clear()
+	if meeting then drop(meeting); meeting=nil end
+	fragments,lastSnapshot=nil,nil
 	for id, m in pairs(M.members) do
 		drop(m)
 		M.members[id] = nil

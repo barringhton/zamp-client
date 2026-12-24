@@ -1,0 +1,6 @@
+# The launcher verifies this base byte for byte. Preserve the supplied IDE
+# and the Sanny source files across Git checkouts on Windows and Linux.
+data/script/main.scm binary
+data/peds.ide -text
+scm/systems/** -text
+launcher/Zamp.ico binary

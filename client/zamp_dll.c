@@ -18,6 +18,7 @@
 #include <excpt.h>
 #include <ctype.h>
 #include "zamp_blobs.h"
+#include "account.h"
 
 /* ======================== PURE-C THREAD-SAFE VEH CRASH LOGGER ======================== */
 static PVOID g_veh = NULL;
@@ -694,6 +695,7 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
     (void)param;
     DWORD myPid = GetCurrentProcessId();
     int loggedFreeze = 0;
+    DWORD lastPause = 0;
     while (!g_stopWatchdog) {
         Sleep(1000);
         if (g_stopWatchdog) break;
@@ -707,6 +709,7 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
         }
         /* Ignore normal pause menu or unfocused Alt-Tab pause (AllowAltTabbingWithoutPausing=0). */
         if (!IsBadReadPtr((const void *)0xBA67A4, 1) && *(const uint8_t *)0xBA67A4 != 0) {
+            lastPause = now;
             loggedFreeze = 0;
             continue;
         }
@@ -714,9 +717,13 @@ static DWORD WINAPI watchdog_thread(LPVOID param) {
         DWORD fgPid = 0;
         if (fg) GetWindowThreadProcessId(fg, &fgPid);
         if (fgPid != myPid || IsIconic(fg)) {
+            lastPause = now;
             loggedFreeze = 0;
             continue;
         }
+        /* Allow the render thread to process the first focus message. */
+        if (lastPause && now - lastPause < 6000) continue;
+        lastPause = 0;
         if (loggedFreeze) continue;
         loggedFreeze = 1;
         HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, g_mainTid);

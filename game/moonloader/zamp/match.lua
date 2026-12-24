@@ -16,6 +16,10 @@ local KIND_VERSUS, KIND_HOLD, KIND_CRAZY, KIND_WAR = 1, 2, 3, 4
 local VRS_ROUND   = 54672
 local VRS_SCORE_A = 54676 -- infected score
 local VRS_SCORE_B = 54680 -- survivor score
+local VRS_TOTAL_A, VRS_TOTAL_B = 0xd59c, 0xd5a0
+local VRS_TEAM, VRS_SIDE = 0xd804, 0xc474
+local versusSide = 0 -- side for odd rounds. The other side plays even rounds.
+local VRS_DURATION = 0xf2b8 -- TIME2 accumulates 90 s at each later round
 local WAVE_TIMER  = 55540 -- INF_WVS & WAVES countdown timer (ms)
 local CRZ_WAVE    = 54660
 local CRZ_LIVES   = 54668 -- 0xD58C: GMD_CR3 ("Жизней" in WAVES)
@@ -23,6 +27,7 @@ local CRZ_LIVES   = 54668 -- 0xD58C: GMD_CR3 ("Жизней" in WAVES)
 local HLD_LOC       = 52652
 local HLD_WAVE      = 54288 -- 0xD410: GAME54 ("Номер волны", 46 refs in GMD_HLD)
 local HLD_PREP      = 55176
+local HLD_DURATION, HLD_PLUS = 0xd784, 0xd734
 local HLD_TIMER     = 55184
 local HLD_EVAC      = 55248
 
@@ -32,6 +37,7 @@ local WAR_F1, WAR_F2, WAR_F3, WAR_F4 = 50428, 50432, 50436, 50440
 local SPAWNER_LIMITS = {54732, 53344, 53348, 53356, 53352}
 
 local net
+local matchSerial = nil
 local myId = 0
 local hostId = 0
 local srv = nil         -- latest state received from server
@@ -41,32 +47,17 @@ local savedLimits = nil -- non-nil while spawner limits are zeroed on a non-host
 local lastSentAt = 0
 local lastSent = nil
 local hostArena = nil   -- {x, y, z, round, loc}
-local prevPos = nil     -- {x, y, z} to detect mode-triggered arena teleports
-local roundWaitAt = 0   -- brief wait for crazy/versus arena teleport on round increment
-local pendingJump = nil -- {x, y, z, at} debounce intermediate staging teleports
+local placement = {}
 local wasDead = false
 local wasHost = false
 
 -- Guest-side tracking
-local syncedRound = nil
-local syncedArena = nil
-local lastTpAt = 0
-local tpShieldUntil = 0 -- brief explosion/fire immunity after warpToArena
-local guestWasDead = false
-local guestRespawnAt = 0
-local holdWarped = false
+local holdLocation
 local stepAt = 0
 local warSynced = nil   -- {f1, f2, f3, f4} last synced server values for KIND_WAR
 local warStableAt = 0
 
 M.state = nil
-
-local function call(name, ...)
-	local fn = _G[name]
-	if type(fn) ~= 'function' then return nil end
-	local ok, a, b, c = pcall(fn, ...)
-	if ok then return a, b, c end
-end
 
 local function findScript(name)
 	local s, n = mem.u32(mem.ACTIVE_SCRIPTS), 0
@@ -101,22 +92,6 @@ local function validArenaCoord(ax, ay, az)
 		and (ax ~= 0 or ay ~= 0)
 end
 
--- Sync WAVES/INF_WVS arena locals 20@, 21@, 22@ (+0x8C/+0x90/+0x94) so wave
--- scripts run from the shared arena (never use overrideNextRestart, which
--- bypasses ZA's own respawn weapon/armour/HUD setup).
-local function syncWaveLocals(kind, ax, ay, az)
-	if (kind ~= KIND_CRAZY and kind ~= KIND_VERSUS) or not validArenaCoord(ax, ay, az) then return end
-	local sc = findScript(kind == KIND_CRAZY and 'waves' or 'inf_wvs')
-	if sc then
-		local lx, ly = mem.f32(sc + 0x3C + 20 * 4), mem.f32(sc + 0x3C + 21 * 4)
-		if not lx or lx ~= lx or dist2(lx, ly, ax, ay) > 30 * 30 then
-			mem.wf32(sc + 0x3C + 20 * 4, ax)
-			mem.wf32(sc + 0x3C + 21 * 4, ay)
-			mem.wf32(sc + 0x3C + 22 * 4, az)
-		end
-	end
-end
-
 local function pauseSpawners(pause)
 	local base = mem.scmBase()
 	if base == 0 then return end
@@ -143,27 +118,35 @@ function M.init(n)
 	net = n
 end
 
-function M.connected(id)
+function M.setTeam(oddSide)
+	versusSide = oddSide == 1 and 1 or 0
+end
+
+function M.connected(id,oddSide)
+	M.setTeam(oddSide)
 	myId = id or 0
+	matchSerial = nil
 	hostId = 0
 	srv = nil
 	lastSentAt, lastSent = 0, nil
-	hostArena, prevPos, wasDead, wasHost = nil, nil, false, false
-	syncedRound, syncedArena, lastTpAt, stepAt = nil, nil, 0, 0
+	hostArena, placement, wasDead, wasHost = nil, {}, false, false
+	holdLocation, stepAt = nil, 0
 	warSynced, warStableAt = nil, 0
 	pauseSpawners(false)
 	M.state = nil
 end
 
 function M.onWorldRestart()
-	syncedRound, syncedArena, lastTpAt = nil, nil, 0
-	hostArena, prevPos, lastSent, roundWaitAt, pendingJump = nil, nil, nil, 0, nil
-	tpShieldUntil, guestWasDead, guestRespawnAt, holdWarped = 0, false, 0, false
+	-- Losing a life isn't a new match. Only a full SCM restart by the host
+	-- ends the last wave or round for everyone.
+	if placement.round and myId == hostId and myId > 0 then
+		net:sendReliable(P.MATCH, string.char(0))
+		srv = nil
+	end
+
+	hostArena, lastSent, placement, wasHost = nil, nil, {}, false
 end
 
--- Native ZAMP 81.9e SCM hook globals (unused slots $16004..$16008 = 64016..64032):
--- WAVES & INF_WVS read ZAMP_ARENA_* directly during spawn/respawn (full weapons/HUD, 0 post-spawn warp),
--- and GMD_HLD reads ZAMP_HOLD_LOC before spawning the player or starting BOUNDAR.
 local ZAMP_ARENA_ON = 59200
 local ZAMP_ARENA_X  = 62180
 local ZAMP_ARENA_Y  = 62184
@@ -183,40 +166,124 @@ local function setNativeArena(on, ax, ay, az)
 	end
 end
 
-local function setHoldParam(loc)
-	if not loc or loc < 0 or loc > 127 then return end
+-- Session.txt yields before the game's own spawn and reports the result
+-- after ground validation. The round counter increments later in WAVES.
+local GATE = 0xca1c
+local function placementStep(kind)
 	local base = mem.scmBase()
-	if base ~= 0 then
-		mem.wi32(base + ZAMP_HOLD_LOC, loc)
-		if mem.u16(base + 0x426CC - 6) == 0x0004
-			and mem.u8(base + 0x426CC - 4) == 0x02
-			and mem.u16(base + 0x426CC - 3) == 0xC9DC
-			and mem.u8(base + 0x426CC - 1) == 0x04 then
-			mem.w8(base + 0x426CC, loc)
-			mem.wi32(base + 51676, loc)
+	if base == 0 then return true end
+	local gate = mem.i32(base+GATE)
+	if gate == 0 then return placement.busy end
+	if kind == KIND_VERSUS and (gate==25 or gate==26) then
+		local old = placement.round or 0
+		local target = gate==26 and old+1 or 1
+		if srv and srv.kind == kind and srv.round>=target then
+			target=srv.round
+		elseif myId~=hostId then
+			return true
 		end
+		local side=(versusSide+target-1)%2
+		mem.wi32(base+VRS_SIDE,side)
+		mem.wi32(base+VRS_TEAM,1-versusSide)
+		ui.log(string.format('versus: round %d, side %s',target,side==0 and 'survivors' or 'infected'))
+		mem.wi32(base+GATE,0)
+		return true
 	end
+	local first = kind == KIND_CRAZY and 11 or 21
+	local counter = base + (kind == KIND_CRAZY and CRZ_WAVE or VRS_ROUND)
+	if gate == first + 3 then
+		local ped = mem.playerPed()
+		if ped == 0 then return true end
+		local x,y,z = mem.pos(ped)
+		if not validArenaCoord(x,y,z) then return true end
+		local point = placement.center or {x=x, y=y, z=z, loc=0, round=placement.target}
+		placement.center, placement.round = point, placement.target
+		placement.busy = false
+		if hostId == myId then hostArena = point end
+		setNativeArena(true,point.x,point.y,point.z)
+		mem.wi32(base+GATE,0)
+		ui.log(string.format('arena %d: round %d, native spawn %.1f %.1f %.1f', kind, placement.round, x,y,z))
+		return true
+	end
+	if gate ~= first and gate ~= first+1 and gate ~= 13 then return true end
+	local shared = srv and srv.kind == kind and srv.round > 0 and validArenaCoord(srv.ax,srv.ay,srv.az)
+	local nextRound = gate == first+1
+	local respawn = gate == 13
+	local old = placement.round or 0
+	-- A late join or host migration adopts the existing wave. Only a
+	-- fresh host or the start of its next wave may draw a random point.
+	local point
+	local target = nextRound and old + 1 or 1
+	if respawn and old > 0 then
+		target, point = old, placement.center
+	end
+	if shared and (not nextRound or srv.round > old) and srv.round >= target then
+		target = srv.round
+		point = {x=srv.ax,y=srv.ay,z=srv.az,round=target,loc=0}
+	elseif myId ~= hostId and not point then
+		return true
+	end
+	if point then setNativeArena(true,point.x,point.y,point.z)
+	else setNativeArena(false) end
+	mem.wi32(counter,respawn and target or target-1)
+	if kind == KIND_VERSUS then
+		-- Native setup normally assumes the first local round is
+		-- round one, even for a player joining in the middle.
+		mem.wi32(base+VRS_TEAM,1-versusSide)
+		if shared and srv.round == target then
+			mem.wi32(base+VRS_TOTAL_A,srv.totalA)
+			mem.wi32(base+VRS_TOTAL_B,srv.totalB)
+		end
+		local total = 120000 + (target-1)*90000
+		mem.wi32(base+VRS_DURATION, total - (nextRound and 90000 or 120000))
+	end
+	placement.target,placement.center,placement.busy = target,point,true
+	mem.wi32(base+GATE,0)
+	return true
+end
+
+-- Before SELECT_MAP, the server supplies a zero-based location even
+-- when the world was restarted and all SCM variables were cleared.
+local function setHoldParam(loc)
+	if loc and loc>=0 and loc<12 then holdLocation=loc end
+end
+local holdMap={sa={0,12},iii={12,4},vc={16,4},lcs={20,2},vcs={22,2}}
+function M.startHold(base,map,fallback)
+	local ids=holdMap[map] or holdMap.sa
+	local loc=holdLocation or fallback or 0
+	if loc<0 or loc>=ids[2] then loc=0 end
+	mem.wi32(base+ZAMP_HOLD_LOC,loc)
+	mem.wi32(base+0xcb0c,ids[1]+loc)
+	ui.log('=== ZAMP: Hold '..tostring(map)..', base '..loc)
 end
 
 function M.reset()
 	pauseSpawners(false)
-	srv, hostArena, prevPos, wasDead, wasHost = nil, nil, nil, false, false
-	syncedRound, syncedArena, stepAt = nil, nil, 0
+	srv, hostArena, placement, wasDead, wasHost = nil, nil, {}, false, false
+	holdLocation, stepAt = nil, 0
 	warSynced, warStableAt = nil, 0
 	M.state = nil
 end
 
 function M.onMatch(rd, now)
+	local serial = rd:u32()
+	if rd.bad or (matchSerial and (serial == matchSerial or (serial-matchSerial)%4294967296 > 2147483647)) then return end
+	matchSerial = serial
 	local h = rd:u16()
 	local kind = rd:u8()
 	if rd.bad then return end
+	if h ~= hostId then wasHost = false end
 	hostId = h
 	if kind == 0 then
 		pauseSpawners(false)
 		setNativeArena(false)
 		srv = nil
-		hostArena, prevPos, lastSent = nil, nil, nil
-		syncedRound, syncedArena, holdWarped = nil, nil, false
+		hostArena, lastSent = nil, nil
+		if placement.round and h ~= myId then
+			placement = {}
+			mem.w8(0xBA67A5,1)
+		end
+
 		M.state = nil
 		if rd:left() >= 1 then setHoldParam(rd:u8()) end
 		return
@@ -227,24 +294,21 @@ function M.onMatch(rd, now)
 	local ax, ay, az = rd:f32(), rd:f32(), rd:f32()
 	local timerMs = rd:i32()
 	local scoreA, scoreB = rd:i32(), rd:i32()
+	local totalA, totalB = 0, 0
+	if kind == KIND_VERSUS then totalA,totalB=rd:i32(),rd:i32() end
 	if rd.bad then return end
 	if kind == KIND_HOLD and loc >= 0 then setHoldParam(loc) end
-	if (kind == KIND_CRAZY or kind == KIND_VERSUS) and validArenaCoord(ax, ay, az) then
-		setNativeArena(true, ax, ay, az)
-	elseif kind ~= KIND_CRAZY and kind ~= KIND_VERSUS then
-		setNativeArena(false)
-	end
-	-- Detect when GMD_HLD has paused the wave timer (e.g. "Убейте танка!"):
-	-- two consecutive updates with the exact same timerMs on the same round/phase.
-	local paused = false
-	if kind == KIND_HOLD and srv and srv.kind == kind and srv.round == round and srv.phase == phase
-		and timerMs > 0 and srv.timerMs == timerMs and (now - srv.recvAt) >= 800 then
-		paused = true
+	if kind == KIND_CRAZY or kind == KIND_VERSUS then
+		if srv and srv.kind == kind and round < srv.round then return end
+		if placement.round == round and not placement.busy and validArenaCoord(ax,ay,az) then
+			placement.center = {x=ax,y=ay,z=az,round=round,loc=0}
+			setNativeArena(true,ax,ay,az)
+		end
 	end
 	srv = {
 		host = h, kind = kind, phase = phase, round = round, loc = loc,
-		ax = ax, ay = ay, az = az, timerMs = timerMs, paused = paused,
-		scoreA = scoreA, scoreB = scoreB, recvAt = now,
+		ax = ax, ay = ay, az = az, timerMs = timerMs,
+		scoreA = scoreA, scoreB = scoreB, totalA = totalA, totalB = totalB, recvAt = now,
 	}
 	M.state = srv
 end
@@ -285,10 +349,50 @@ local function readLocal(kind)
 	}
 end
 
+-- Advance the native thread through its normal pickup cleanup and timer
+-- setup. Writing both clocks at once can make it start the wave twice.
+-- This also runs when a newly joined client immediately becomes the host.
+local function syncHold(now, st, host)
+	if not srv or srv.kind~=KIND_HOLD or srv.round<1 or (host and srv.adopted) then return true end
+	if not st or st.round<1 or st.loc~=srv.loc or st.timerMs<=0 then return false end
+	if st.round>srv.round or (st.round==srv.round and st.phase>srv.phase) then return true end
+	local b = mem.scmBase()
+	if st.round<srv.round and st.phase==1 then
+		-- End the old wave and let GMD_HLD run its rewards sequence first.
+		mem.wi32(b+HLD_TIMER,0)
+		return false
+	end
+	if st.round~=srv.round then
+		mem.wi32(b+HLD_WAVE,srv.round)
+		st.round=srv.round
+	end
+	-- Duration accumulates in HORDE_TIMER2. The native script adds the
+	-- map's increment when preparation finishes (except the first wave).
+	local count = srv.round - (st.phase==0 and 1 or 0)
+	local total = count==0 and 0 or 80000+(count-1)*mem.i32(b+HLD_PLUS)
+	mem.wi32(b+HLD_DURATION,total)
+	local off = st.phase==0 and HLD_PREP or (st.phase==1 and HLD_TIMER or HLD_EVAC)
+	if st.phase<srv.phase then
+		mem.wi32(b+off,0)
+		return false
+	end
+	local left=math.max(0,srv.timerMs-math.max(0,now-srv.recvAt))
+	if math.abs(st.timerMs-left)>300 or left==0 then
+		if math.abs(st.timerMs-left)>1000 then
+			ui.log(string.format('hold: base %d wave %d phase %d, clock %d -> %d ms',st.loc,st.round,st.phase,st.timerMs,left))
+		end
+		mem.wi32(b+off,left)
+		st.timerMs=left
+	end
+	srv.adopted=true
+	return true
+end
+
 local function hostTick(now, kind, dead)
 	pauseSpawners(false)
 	local st = readLocal(kind)
 	if not st then return end
+	if kind==KIND_HOLD and (dead or st.round<1 or st.timerMs<=0 or not syncHold(now,st,true)) then return end
 	-- Host migration: when transitioning from guest to host while an active
 	-- match state already exists from the previous host, seed hostArena (or
 	-- war faction counts) from srv so we don't warp everyone to a wrong spot
@@ -312,85 +416,50 @@ local function hostTick(now, kind, dead)
 				st = readLocal(kind) or st
 			elseif not hostArena and validArenaCoord(srv.ax, srv.ay, srv.az) then
 				hostArena = {x = srv.ax, y = srv.ay, z = srv.az, round = st.round, loc = st.loc}
-				prevPos = {st.x, st.y, st.z}
 			end
 		end
 		lastSent = nil
 	end
-	-- Match restart / round reset: when st.round drops back to <= 1 after
-	-- being > 1, clear hostArena and lastSent so we capture the new match's
-	-- starting position and broadcast immediately.
-	if kind ~= KIND_WAR and hostArena and hostArena.round > 1 and st.round <= 1 then
-		hostArena, prevPos, lastSent = nil, nil, nil
-	end
-	-- Record arena center on first spawn, on round/location change, or when the
-	-- mode script warps a living host to a new arena (>120 m jump). Never
-	-- overwrite the arena with a death/respawn jump while dead or on the first
-	-- alive tick after dying in the same round.
-	if dead then
+	if kind == KIND_CRAZY or kind == KIND_VERSUS then
+		if not placement.round or st.round ~= placement.round then return end
+		if srv and srv.kind == kind and srv.round > placement.round then
+			mem.wi32(mem.scmBase()+WAVE_TIMER,0)
+			return
+		end
+		-- An AFK handoff can promote a player while WAVES is still
+		-- initializing. Seed only after the native round has started.
+		if srv and srv.kind == kind and srv.round == st.round and not srv.adopted then
+			local base = mem.scmBase()
+			local left = math.max(0, srv.timerMs - math.max(0,now-srv.recvAt))
+			if st.timerMs-left > 250 or (kind ~= KIND_CRAZY and left-st.timerMs > 250) then
+				ui.log(string.format('arena %d: round %d, clock %d -> %d ms',kind,st.round,st.timerMs,left))
+				mem.wi32(base+WAVE_TIMER,left)
+				st.timerMs = left
+			end
+			if kind == KIND_VERSUS and not lastSent then
+				mem.wi32(base+VRS_SCORE_A,srv.scoreA)
+				mem.wi32(base+VRS_SCORE_B,srv.scoreB)
+				st.scoreA,st.scoreB=srv.scoreA,srv.scoreB
+			end
+			srv.adopted = true
+		end
+		hostArena = placement.center
+	elseif dead then
 		wasDead = true
-		if kind == KIND_WAR or not hostArena then return end
+		if kind == KIND_WAR then return end
 	else
-		if kind == KIND_WAR and wasDead and lastSent then
-			-- Don't broadcast zeroed war counters right after host respawn.
-			if st.round == 0 and st.loc == 0 and st.scoreA == 0 and st.scoreB == 0
-				and (lastSent.round > 0 or lastSent.loc > 0 or lastSent.scoreA > 0 or lastSent.scoreB > 0) then
-				return
-			end
-		end
-		local jumped = not wasDead and prevPos and dist2(st.x, st.y, prevPos[1], prevPos[2]) > 350 * 350
-		if kind == KIND_CRAZY or kind == KIND_VERSUS then
-			-- Ignore sky/staging coordinates (e.g. 28, 28, 2801) AND jetpack / in-air
-			-- flight so flying around the arena with the jetpack bonus never broadcasts
-			-- a fake mid-air arena teleport (e.g. Z=124) to guests.
-			local ped = mem.playerPed()
-			local airborne = ped ~= 0 and (mem.hasJetpack(ped) or call('isCharInAir', PLAYER_PED))
-			if not validArenaCoord(st.x, st.y, st.z) or airborne then
-				prevPos = {st.x, st.y, st.z}
-				return
-			end
-			-- Real crazy/versus wave teleports jump >350 m across the map; wait 1.2 s
-			-- for the host to settle before broadcasting so guests warp only ONCE.
-			if hostArena and dist2(st.x, st.y, hostArena.x, hostArena.y) > 350 * 350 then
-				if not pendingJump or dist2(st.x, st.y, pendingJump.x, pendingJump.y) > 50 * 50 then
-					pendingJump = {x = st.x, y = st.y, z = st.z, at = now}
-					prevPos = {st.x, st.y, st.z}
-					return
-				elseif now - pendingJump.at < 1200 then
-					prevPos = {st.x, st.y, st.z}
-					return
-				end
-				hostArena = {x = st.x, y = st.y, z = st.z, round = st.round, loc = st.loc}
-				pendingJump, roundWaitAt = nil, 0
-			elseif hostArena and st.round > hostArena.round then
-				if roundWaitAt == 0 then roundWaitAt = now end
-				if now - roundWaitAt < 2000 then
-					prevPos = {st.x, st.y, st.z}
-					return
-				end
-				hostArena = {x = st.x, y = st.y, z = st.z, round = st.round, loc = st.loc}
-				roundWaitAt = 0
-			elseif not hostArena then
-				hostArena = {x = st.x, y = st.y, z = st.z, round = st.round, loc = st.loc}
-			else
-				pendingJump = nil
-			end
-		elseif not hostArena or hostArena.round ~= st.round or hostArena.loc ~= st.loc or jumped then
+		if kind == KIND_WAR and wasDead and lastSent and st.round == 0 and st.loc == 0
+			and st.scoreA == 0 and st.scoreB == 0 and
+			(lastSent.round > 0 or lastSent.loc > 0 or lastSent.scoreA > 0 or lastSent.scoreB > 0) then return end
+		if not hostArena or hostArena.round ~= st.round or hostArena.loc ~= st.loc then
 			if validArenaCoord(st.x, st.y, st.z) then
-				hostArena = {x = st.x, y = st.y, z = st.z, round = st.round, loc = st.loc}
+				hostArena = {x=st.x,y=st.y,z=st.z,round=st.round,loc=st.loc}
 			end
 		end
-		prevPos = {st.x, st.y, st.z}
 		wasDead = false
 	end
-
-	if kind == KIND_HOLD and hostArena and hostArena.loc >= 0 then
-		setHoldParam(hostArena.loc)
-	elseif (kind == KIND_CRAZY or kind == KIND_VERSUS) and hostArena then
-		-- Keep native SCM respawn locked to the active arena while host is dead,
-		-- and unlock during normal alive play so WAVES can roll the next wave's new arena.
-		setNativeArena(dead, hostArena.x, hostArena.y, hostArena.z)
-	end
+	if not hostArena then return end
+	if kind == KIND_HOLD and hostArena.loc >= 0 then setHoldParam(hostArena.loc) end
 	local changed = not lastSent
 		or lastSent.kind ~= st.kind or lastSent.phase ~= st.phase
 		or lastSent.round ~= st.round or lastSent.loc ~= st.loc
@@ -399,10 +468,14 @@ local function hostTick(now, kind, dead)
 		or dist2(lastSent.ax, lastSent.ay, hostArena.x, hostArena.y) > 25
 	if not changed and now - lastSentAt < 1000 then return end
 
-	local w = P.writer(40)
+	local w = P.writer(48)
 	w:u8(st.kind):u8(st.phase):u32(st.round):u32(st.loc)
 	w:f32(hostArena.x):f32(hostArena.y):f32(hostArena.z)
 	w:u32(math.max(0, st.timerMs)):u32(st.scoreA):u32(st.scoreB)
+	if kind == KIND_VERSUS then
+		local base = mem.scmBase()
+		w:u32(mem.i32(base+VRS_TOTAL_A)):u32(mem.i32(base+VRS_TOTAL_B))
+	end
 	net:sendReliable(P.MATCH, w:string())
 	lastSentAt = now
 	lastSent = {
@@ -415,65 +488,6 @@ local function hostTick(now, kind, dead)
 		ax = hostArena.x, ay = hostArena.y, az = hostArena.z,
 		timerMs = st.timerMs, scoreA = st.scoreA, scoreB = st.scoreB, recvAt = now,
 	}
-end
-
-local BOUNDAR_END = 0x3C2EBF -- 004E end_thread in BOUNDAR (81.9e)
-
-local function stopBoundar()
-	local base = mem.scmBase()
-	if base == 0 or mem.u16(base + BOUNDAR_END) ~= 0x004E then return end
-	local s, n = mem.u32(mem.ACTIVE_SCRIPTS), 0
-	while s ~= 0 and n < 4000 do
-		if ffi.string(ffi.cast('const char*', s + 8), 8):match('^[^%z]*') == 'boundar' then
-			mem.w32(s + 0x14, base + BOUNDAR_END)
-			mem.w32(s + 0xCC, 0)
-		end
-		s, n = mem.u32(s), n + 1
-	end
-end
-
-local warpSeq = 0
-local function warpToArena(ax, ay, az, kind)
-	local ped = mem.playerPed()
-	if mem.i32(0xB72914) ~= 0 or (ped ~= 0 and mem.u8(ped + mem.E_AREA) ~= 0) then
-		call('setActiveInterior', 0)
-		mem.w8(0xB72914, 0)
-		call('setCharInterior', PLAYER_PED, 0)
-		if call('isCharInAnyCar', PLAYER_PED) then
-			local car = call('storeCarCharIsInNoSave', PLAYER_PED)
-			if car then call('setVehicleInterior', car, 0) end
-		end
-	end
-	-- Keep hold spawns tightly inside the base/underground garage (3 m); vary
-	-- crazy/versus spawns 8..15 m around the arena so players don't stack.
-	warpSeq = warpSeq + 1
-	local ang = (((myId or 1) * 2.39996) + warpSeq * 1.61803) % (math.pi * 2)
-	local r = (kind == KIND_HOLD) and 3.0 or (8.0 + ((warpSeq * 3) % 8))
-	local tx, ty = ax + math.cos(ang) * r, ay + math.sin(ang) * r
-	call('requestCollision', tx, ty)
-	local tz = az + 0.5
-	if az >= 2.0 then
-		local gz = call('getGroundZFor3dCoord', tx, ty, az + 1.5)
-		if not gz or gz < 1.0 then
-			local gzHigh = call('getGroundZFor3dCoord', tx, ty, az + 15.0)
-			if gzHigh and gzHigh > 1.0 and math.abs(gzHigh - az) < 12.0 then gz = gzHigh end
-		end
-		if gz and gz > -50 and math.abs(gz - az) < 3.0 then tz = gz + 0.5 end
-	end
-	if call('isCharInAnyCar', PLAYER_PED) then
-		local car = call('storeCarCharIsInNoSave', PLAYER_PED)
-		if car then call('setCarCoordinates', car, tx, ty, tz) end
-	elseif az < 2.0 and ped ~= 0 then
-		-- Underground bases (e.g. LS airport garage at Z=-1.2): setCharCoordinates
-		-- snaps negative Z up to the surface/train tracks above! Set transform directly.
-		mem.setPos(ped, tx, ty, az + 0.4)
-		mem.setVel(ped, 0, 0, 0)
-		mem.syncRW(ped)
-	else
-		call('setCharCoordinates', PLAYER_PED, tx, ty, tz)
-	end
-	local okW, W = pcall(require, 'zamp.world')
-	if okW and W and W.grantSpawnShield then W.grantSpawnShield(3000) end
 end
 
 local function guestTick(now, kind, dead)
@@ -490,142 +504,41 @@ local function guestTick(now, kind, dead)
 	local base = mem.scmBase()
 	local ped = mem.playerPed()
 	if base == 0 or ped == 0 then return end
-	local x, y, z = mem.pos(ped)
-	if not x or x ~= x or math.abs(x) > 10000 then return end
-
-	-- Match restart / round reset: when srv.round drops back to <= 1 after
-	-- being > 1, clear syncedRound/syncedArena so we immediately re-sync to
-	-- the new match's starting arena and wave.
-	if kind ~= KIND_WAR and syncedRound and syncedRound > 1 and srv.round <= 1 then
-		syncedRound, syncedArena, lastTpAt = nil, nil, 0
-	end
-
-	if dead then
-		guestWasDead = true
-		syncedRound, syncedArena = nil, nil
+	if dead then return end
+	if kind == KIND_HOLD then
+		syncHold(now,readLocal(kind),false)
 		return
 	end
-	if guestWasDead then
-		guestWasDead = false
-		guestRespawnAt = now
+	if kind == KIND_CRAZY or kind == KIND_VERSUS then
+		if not placement.round or placement.round > srv.round then return end
+		if placement.round < srv.round then
+			-- Let the local script clean up the old wave and fade out.
+			mem.wi32(base+WAVE_TIMER,0)
+			return
+		end
+		local counter = kind == KIND_CRAZY and CRZ_WAVE or VRS_ROUND
+		if mem.i32(base+counter) < placement.round then return end
 	end
-	-- In crazy/versus, wait 2.5 s after respawning so WAVES finishes its own
-	-- respawn fade & skin-swap cleanly before we warp to the shared arena
-	-- (prevents 8s black-screen respawn loops and losing extra lives).
-	local respawning = (kind == KIND_CRAZY or kind == KIND_VERSUS) and guestRespawnAt > 0 and (now - guestRespawnAt < 2500)
-	local elapsed = srv.paused and 0 or math.max(0, now - srv.recvAt)
+	local elapsed = math.max(0, now - srv.recvAt)
 	local expected = math.max(0, math.floor(srv.timerMs - elapsed))
-	local holdLateJoin = kind == KIND_HOLD and syncedRound == nil
-		and (srv.phase == 2 or srv.phase == 1)
-
-	-- For a late-joiner entering KIND_HOLD mid-wave or mid-evac, sync location,
-	-- wave and skip prep/hold timers BEFORE warping to the arena so gmd_hld
-	-- advances immediately into the active phase.
-	-- Sync hold location BEFORE warping so local BOUNDAR matches the host's base.
-	if kind == KIND_HOLD and srv.loc >= 0 and mem.i32(base + HLD_LOC) ~= srv.loc then
-		mem.wi32(base + HLD_LOC, srv.loc)
-	end
-	if holdLateJoin then
-		if srv.round > 0 and mem.i32(base + HLD_WAVE) ~= srv.round then
-			mem.wi32(base + HLD_WAVE, srv.round)
-		end
-		if mem.i32(base + HLD_PREP) > 1 then mem.wi32(base + HLD_PREP, 1) end
-		if srv.phase >= 2 and mem.i32(base + HLD_TIMER) > 1 then
-			mem.wi32(base + HLD_TIMER, 1)
-		end
-		if expected > 0 then
-			local off = srv.phase == 2 and HLD_EVAC or HLD_TIMER
-			mem.wi32(base + off, expected)
-		end
-	end
-
-	-- Sync arena position: on first sync, when round/arena changes, or if the
-	-- local mode script warped us away (>260 m from host arena).
-	-- War mode is open-world, so never force-warp players together there.
-	local waveEnding = (kind == KIND_CRAZY or kind == KIND_VERSUS) and syncedRound == srv.round and expected <= 4000
-	local validArena = kind ~= KIND_WAR and validArenaCoord(srv.ax, srv.ay, srv.az)
-	if validArena then
-		syncWaveLocals(kind, srv.ax, srv.ay, srv.az)
-		if kind == KIND_CRAZY or kind == KIND_VERSUS then
-			setNativeArena(true, srv.ax, srv.ay, srv.az)
-		end
-	end
-	if validArena and not dead and not respawning and not waveEnding and (holdLateJoin or now - lastTpAt > 2500) then
-		local arenaMoved = not syncedArena or dist2(syncedArena[1], syncedArena[2], srv.ax, srv.ay) > 60 * 60
-		local d2 = dist2(x, y, srv.ax, srv.ay)
-		local badZ = kind == KIND_HOLD and z and math.abs(z - srv.az) > 8.0
-		local needTp = (holdLateJoin and (d2 > 25 * 25 or badZ))
-			or badZ
-			or (syncedRound ~= srv.round and d2 > 140 * 140)
-			or (arenaMoved and d2 > 280 * 280)
-			or d2 > 360 * 360
-		if needTp then
-			if kind == KIND_HOLD then
-				if d2 > 80 * 80 then holdWarped = true end
-				pcall(stopBoundar)
-			end
-			warpToArena(srv.ax, srv.ay, srv.az, kind)
-			syncedRound = srv.round
-			syncedArena = {srv.ax, srv.ay, srv.az}
-			lastTpAt = now
-			ui.log(string.format('матч: перенос на общую арену %.0f %.0f %.0f (раунд %d)', srv.ax, srv.ay, srv.az, srv.round))
-		elseif syncedRound == nil then
-			syncedRound = srv.round
-			syncedArena = {srv.ax, srv.ay, srv.az}
-		end
-	end
 
 	-- Sync timers, round and scores.
 	if kind == KIND_VERSUS then
-		if srv.round > 0 and mem.i32(base + VRS_ROUND) ~= srv.round then
-			mem.wi32(base + VRS_ROUND, srv.round)
-		end
+		if mem.i32(base+0xc490)==1 then return end -- ROUND_ENDED
+		mem.wi32(base+VRS_TOTAL_A,srv.totalA)
+		mem.wi32(base+VRS_TOTAL_B,srv.totalB)
 		if mem.i32(base + VRS_SCORE_A) ~= srv.scoreA then mem.wi32(base + VRS_SCORE_A, srv.scoreA) end
 		if mem.i32(base + VRS_SCORE_B) ~= srv.scoreB then mem.wi32(base + VRS_SCORE_B, srv.scoreB) end
 		local cur = mem.i32(base + WAVE_TIMER)
-		if expected > 2000 then
-			if cur > 0 and math.abs(cur - expected) > 400 then
-				mem.wi32(base + WAVE_TIMER, expected)
-			end
-		elseif cur > expected + 400 then
-			mem.wi32(base + WAVE_TIMER, math.max(200, expected))
-		end
-	elseif kind == KIND_HOLD then
-		if holdWarped then pcall(stopBoundar) end
-		-- GMD_HLD stops the old timer only below 1 and then increments
-		-- HLD_WAVE itself. Let it finish before copying the next round.
-		if srv.phase == 0 and srv.round > 1 and mem.i32(base+HLD_PREP) <= 0
-			and mem.i32(base+HLD_TIMER) > 0 and mem.i32(base+HLD_WAVE) < srv.round then
-			mem.wi32(base+HLD_TIMER,0)
-			return
-		end
-		if srv.loc >= 0 and mem.i32(base + HLD_LOC) ~= srv.loc then
-			mem.wi32(base + HLD_LOC, srv.loc)
-		end
-		if srv.round > 0 and mem.i32(base + HLD_WAVE) ~= srv.round then
-			mem.wi32(base + HLD_WAVE, srv.round)
-		end
-		-- Continuously skip prep/hold countdowns if host is already in a later phase
-		-- (even if GMD_HLD initialized HLD_WAVE=1 / HLD_PREP=12000 after first tick).
-		if srv.phase >= 1 and mem.i32(base + HLD_PREP) > 1 then
-			mem.wi32(base + HLD_PREP, 1)
-		end
-		if srv.phase >= 2 and mem.i32(base + HLD_TIMER) > 1 then
-			mem.wi32(base + HLD_TIMER, 1)
-		end
-		local off = srv.phase == 2 and HLD_EVAC or (srv.phase == 1 and HLD_TIMER or HLD_PREP)
-		local cur = mem.i32(base + off)
-		if expected > 2000 then
-			if (cur > 0 and math.abs(cur - expected) > 400) or (srv.phase >= 1 and cur == 0 and mem.i32(base + HLD_PREP) <= 1) then
-				mem.wi32(base + off, expected)
-			end
-		elseif cur > expected + 400 then
-			mem.wi32(base + off, math.max(200, expected))
+		-- End the round through the native transition only after the
+		-- host has moved on. A final result is allowed to reach zero.
+		if srv.round == 5 and srv.timerMs == 0 then
+			mem.wi32(base + WAVE_TIMER,0)
+		else
+			local want = math.max(900,expected)
+			if cur < 700 or math.abs(cur-want) > 400 then mem.wi32(base+WAVE_TIMER,want) end
 		end
 	elseif kind == KIND_CRAZY then
-		if srv.round > 0 and mem.i32(base + CRZ_WAVE) ~= srv.round then
-			mem.wi32(base + CRZ_WAVE, srv.round)
-		end
 		-- Never let a guest hit 0 lives (solo Game Over / Wave 1 restart) while
 		-- the host is still alive and fighting; server resets only on team wipe.
 		if mem.i32(base + CRZ_LIVES) <= 1 then mem.wi32(base + CRZ_LIVES, 2) end
@@ -635,6 +548,10 @@ local function guestTick(now, kind, dead)
 		local cur = mem.i32(base + WAVE_TIMER)
 		-- WAVES advances at zero. Keep the guest inside the last displayed
 		-- second until the host advances, with room for multiple 200 ms ticks.
+		if srv.round >= 8 and srv.timerMs == 0 then
+			mem.wi32(base+WAVE_TIMER,0)
+			return
+		end
 		local want = math.max(900, expected)
 		if cur < 700 or math.abs(cur - want) > 400 then
 			mem.wi32(base + WAVE_TIMER, want)
@@ -670,8 +587,10 @@ local function guestTick(now, kind, dead)
 	end
 end
 
-function M.step(now, inWorld, dead, loading)
-	if not inWorld or loading or myId == 0 or hostId == 0 then return end
+function M.step(now, inWorld, dead, loading, mode)
+	if myId == 0 or hostId == 0 then return end
+	if (mode == 4 or mode == 5) and placementStep(mode == 5 and KIND_CRAZY or KIND_VERSUS) then return end
+	if not inWorld or loading then return end
 	if now < stepAt then return end
 	stepAt = now + 200
 	local kind = detectKind()

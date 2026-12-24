@@ -69,6 +69,56 @@ local function patch(list, on)
 	end
 end
 
+-- Redirect only the GXT operands used by the network menus. Using local
+-- aliases allows /language ru to restore the stock text without editing FXT.
+local menuSites, menuKeys = {}, {}
+local function restoreMenu()
+	patch(menuSites, false)
+	for id in pairs(menuKeys) do clearGxtEntry(id) end
+	menuSites, menuKeys = {}, {}
+end
+
+function M.localizeMenu(mode, selection, inventory)
+	restoreMenu()
+	if not selection and not inventory then return end
+	local base = mem.scmBase()
+	if base == 0 then return end
+	local function label(at, key, text)
+		local alias = 'Z' .. key:sub(2)
+		if not menuKeys[alias] then
+			setGxtEntry(alias, text)
+			menuKeys[alias] = true
+		end
+		menuSites[#menuSites+1] = {at, key .. '\0', alias .. '\0'}
+	end
+	local function scan(first, limit, dictionary)
+		local block = ffi.string(ffi.cast('const char *', base + first), limit - first)
+		-- Type 09 precedes each literal. Its one-based match position is
+		-- also the zero-based offset of the first letter in the key.
+		for pos, key in block:gmatch('()\9([A-Z0-9_]+)%z') do
+			local text = dictionary[key]
+			if text and #key <= 7 then label(first + pos, key, text) end
+		end
+	end
+	if selection then
+		if mode == 0 then scan(0x6a91f, 0x6acb8, selection) end
+		if mode == 1 then scan(0x47f00, 0x500c0, selection) end
+	end
+	if inventory then
+		scan(0x12f640, 0x1354e0, inventory)
+		if mode ~= 0 then scan(0x16b960, 0x170640, inventory) end
+		-- TIME2_STRING holds the label, not the elapsed time. Redirect
+		-- both its initializers and its live value when switching languages.
+		for _, at in ipairs({0x437df,0x4394d,0x45d92,0x46263,0x3c94e6,0xca98}) do
+			label(at,'INV187',inventory.INV187)
+		end
+		for _, at in ipairs({0x44a16,0x4591e,0x5ada7,0x89aed,0x8a289,0xca98}) do
+			label(at,'INV312',inventory.INV312)
+		end
+	end
+	patch(menuSites, true)
+end
+
 -- 06D1 v$k "N_ME" + 0665 $47968: a builder of the player's name key. Its
 -- "N_" branch and F_NAME assignments sit within a few hundred bytes, on
 -- the same var or on the vars 098B joins it into.
@@ -155,6 +205,7 @@ function M.step(players, ents)
 end
 
 function M.clear()
+	restoreMenu()
 	if OWN then patch(OWN, false) end
 	patch(AIM, false)
 	for _, k in ipairs(myKeys) do clearGxtEntry(k) end

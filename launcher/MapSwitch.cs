@@ -62,7 +62,7 @@ namespace Zamp
 				case "lcs": return LCS;
 				case "vcs": return VCS;
 			}
-			throw new Exception("Неизвестная карта сервера: " + map);
+			throw new Exception(Launcher.T("Неизвестная карта сервера: ", "Unknown server map: ") + map);
 		}
 
 		// The family gta.dat holds now, read from which copies are parked.
@@ -136,7 +136,7 @@ namespace Zamp
 		static void Swap(string game, string park, string take)
 		{
 			string active = P(game, @"data\gta.dat");
-			if (!File.Exists(P(game, @"data\" + take))) throw new Exception("нет data\\" + take);
+			if (!File.Exists(P(game, @"data\" + take))) throw new Exception(Launcher.T("нет data\\", "missing data\\") + take);
 			Retry(delegate { File.Move(active, P(game, @"data\" + park)); });
 			Retry(delegate { File.Move(P(game, @"data\" + take), active); });
 		}
