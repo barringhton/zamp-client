@@ -15,7 +15,9 @@
 -- world, and makes the player fireproof. Without the slow world that is a
 -- speed-up, so its energy (the variable SLOWMO starts by clamping) is kept
 -- at 0: TAB needs more than 4, and at 0 an active bullet time ends itself
--- and puts everything back.
+-- and puts everything back. Versus checks INF_SIDE == 0 before
+-- activating slow motion. HTR_JMP and TNK_JMP reuse the same energy
+-- meter for normal infected abilities on the other side.
 --
 -- Saves. Every save in Zombie Andreas (save points, camps, traders, zones,
 -- the office, the bunker, missions, the cheat menu) is `03D8`
@@ -240,7 +242,7 @@ local function scan()
 	at = d:find('\164\3\9SLOWMO\0\0', 1, true)
 	if at and d:byte(at + 11) == 0x86 and d:byte(at + 12) == 0 and d:byte(at + 13) == 2 then
 		energy = u16(at + 13)
-		log(string.format('замедление: энергия $%d держится на нуле', energy))
+		log(string.format('Энергия $%d доступна только заражённым в Versus', energy))
 	else
 		log('замедление: поток SLOWMO не найден')
 	end
@@ -293,7 +295,7 @@ function M.step(now)
 	if mainSize == 0 then return end
 	local base = mem.scmBase()
 	if base == 0 then return end
-	if energy then
+	if energy and not mem.infected(base) then
 		local at = base + energy
 		if mem.f32(at) ~= 0 then mem.wf32(at, 0) end
 	end

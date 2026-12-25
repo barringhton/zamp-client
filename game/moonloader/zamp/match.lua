@@ -38,8 +38,10 @@ local SPAWNER_LIMITS = {54732, 53344, 53348, 53356, 53352}
 
 local net
 local matchSerial = nil
+local epoch, waitingForReset
 local myId = 0
 local hostId = 0
+function M.isHost() return myId>0 and hostId==myId end
 local srv = nil         -- latest state received from server
 local savedLimits = nil -- non-nil while spawner limits are zeroed on a non-host
 
@@ -125,7 +127,7 @@ end
 function M.connected(id,oddSide)
 	M.setTeam(oddSide)
 	myId = id or 0
-	matchSerial = nil
+	matchSerial, epoch, waitingForReset = nil, nil, nil
 	hostId = 0
 	srv = nil
 	lastSentAt, lastSent = 0, nil
@@ -140,8 +142,13 @@ function M.onWorldRestart()
 	-- Losing a life isn't a new match. Only a full SCM restart by the host
 	-- ends the last wave or round for everyone.
 	if placement.round and myId == hostId and myId > 0 then
-		net:sendReliable(P.MATCH, string.char(0))
-		srv = nil
+		local request=P.writer(5):u8(0)
+		if epoch then
+			request:u32(epoch)
+			waitingForReset=os.time()
+		end
+		net:sendReliable(P.MATCH, request:string())
+		srv, M.state = nil, nil
 	end
 
 	hostArena, lastSent, placement, wasHost = nil, nil, {}, false
@@ -168,8 +175,30 @@ end
 
 -- Session.txt yields before the game's own spawn and reports the result
 -- after ground validation. The round counter increments later in WAVES.
+-- A lost reset or a host change at the end of a wave can leave an
+-- already started native thread in the previous city. Re-enter through
+-- the normal fade and setup once, retaining the new server snapshot.
+local function rejoin()
+	if placement.reloading then return end
+	pauseSpawners(false)
+	setNativeArena(false)
+	placement, hostArena, lastSent, wasHost = {reloading=true}, nil, nil, false
+	mem.w8(0xBA67A5,1)
+end
+
+local function differentArena(point,x,y,z)
+	return point and (dist2(point.x,point.y,x,y)>12*12 or math.abs(point.z-z)>8)
+end
+
 local GATE = 0xca1c
 local function placementStep(kind)
+	if placement.reloading then return true end
+	-- Do not draw another arena while another player may have taken
+	-- over. A new epoch, a rejected reset or a handoff resolves this.
+	if waitingForReset then
+		if os.time()-waitingForReset<6 then return true end
+		waitingForReset=nil
+	end
 	local base = mem.scmBase()
 	if base == 0 then return true end
 	local gate = mem.i32(base+GATE)
@@ -196,6 +225,11 @@ local function placementStep(kind)
 		if ped == 0 then return true end
 		local x,y,z = mem.pos(ped)
 		if not validArenaCoord(x,y,z) then return true end
+		if srv and srv.kind==kind and srv.round==placement.target and
+			differentArena({x=x,y=y,z=z},srv.ax,srv.ay,srv.az) then
+			rejoin()
+			return true
+		end
 		local point = placement.center or {x=x, y=y, z=z, loc=0, round=placement.target}
 		placement.center, placement.round = point, placement.target
 		placement.busy = false
@@ -259,33 +293,33 @@ end
 
 function M.reset()
 	pauseSpawners(false)
+	epoch, waitingForReset = nil, nil
 	srv, hostArena, placement, wasDead, wasHost = nil, nil, {}, false, false
 	holdLocation, stepAt = nil, 0
 	warSynced, warStableAt = nil, 0
 	M.state = nil
 end
 
-function M.onMatch(rd, now)
+function M.onMatch(rd, now, serverNow)
 	local serial = rd:u32()
 	if rd.bad or (matchSerial and (serial == matchSerial or (serial-matchSerial)%4294967296 > 2147483647)) then return end
 	matchSerial = serial
 	local h = rd:u16()
 	local kind = rd:u8()
 	if rd.bad then return end
-	if h ~= hostId then wasHost = false end
+	if h ~= hostId then wasHost, waitingForReset = false, nil end
 	hostId = h
 	if kind == 0 then
 		pauseSpawners(false)
 		setNativeArena(false)
 		srv = nil
 		hostArena, lastSent = nil, nil
-		if placement.round and h ~= myId then
-			placement = {}
-			mem.w8(0xBA67A5,1)
-		end
-
-		M.state = nil
+		M.state, waitingForReset = nil, nil
 		if rd:left() >= 1 then setHoldParam(rd:u8()) end
+		local nextEpoch=rd:left()>=4 and rd:u32() or nil
+		local changed=nextEpoch and epoch and nextEpoch~=epoch
+		epoch=nextEpoch
+		if (placement.round or placement.busy) and (h~=myId or changed) then rejoin() end
 		return
 	end
 	local phase = rd:u8()
@@ -297,9 +331,28 @@ function M.onMatch(rd, now)
 	local totalA, totalB = 0, 0
 	if kind == KIND_VERSUS then totalA,totalB=rd:i32(),rd:i32() end
 	if rd.bad then return end
+	-- A host change queued during packet loss carries the remaining
+	-- time when sent. Account for the wait even on retransmission.
+	local sampledAt=now
+	local stamp=kind~=KIND_WAR and rd:left()>=4 and rd:u32() or 0
+	if serverNow and stamp~=0 then
+		local age=(serverNow-stamp+2147483648)%4294967296-2147483648
+		if age>0 and age<60000 then sampledAt=now-math.floor(age) end
+	end
 	if kind == KIND_HOLD and loc >= 0 then setHoldParam(loc) end
 	if kind == KIND_CRAZY or kind == KIND_VERSUS then
-		if srv and srv.kind == kind and round < srv.round then return end
+		local nextEpoch=rd:left()>=4 and rd:u32() or nil
+		local changed=nextEpoch and epoch and nextEpoch~=epoch
+		epoch=nextEpoch
+		if changed then waitingForReset=nil end
+		-- Serial order is already checked above. A newer server sample
+		-- from a fresh game supersedes even a delayed reliable reset.
+		if (changed and (placement.round or placement.busy)) or
+			(placement.round and not placement.busy and
+				((not nextEpoch and round<placement.round) or
+				 round==placement.round and differentArena(placement.center,ax,ay,az))) then
+			rejoin()
+		end
 		if placement.round == round and not placement.busy and validArenaCoord(ax,ay,az) then
 			placement.center = {x=ax,y=ay,z=az,round=round,loc=0}
 			setNativeArena(true,ax,ay,az)
@@ -308,7 +361,7 @@ function M.onMatch(rd, now)
 	srv = {
 		host = h, kind = kind, phase = phase, round = round, loc = loc,
 		ax = ax, ay = ay, az = az, timerMs = timerMs,
-		scoreA = scoreA, scoreB = scoreB, totalA = totalA, totalB = totalB, recvAt = now,
+		scoreA = scoreA, scoreB = scoreB, totalA = totalA, totalB = totalB, recvAt = sampledAt,
 	}
 	M.state = srv
 end
@@ -476,6 +529,7 @@ local function hostTick(now, kind, dead)
 		local base = mem.scmBase()
 		w:u32(mem.i32(base+VRS_TOTAL_A)):u32(mem.i32(base+VRS_TOTAL_B))
 	end
+	if epoch and (kind==KIND_CRAZY or kind==KIND_VERSUS) then w:u32(epoch) end
 	net:sendReliable(P.MATCH, w:string())
 	lastSentAt = now
 	lastSent = {
@@ -496,7 +550,7 @@ local function guestTick(now, kind, dead)
 		pauseSpawners(false)
 		return
 	end
-	if kind == KIND_VERSUS or kind == KIND_HOLD or kind == KIND_CRAZY then
+	if kind == KIND_VERSUS or kind == KIND_CRAZY then
 		pauseSpawners(true)
 	else
 		pauseSpawners(false)
@@ -585,6 +639,17 @@ local function guestTick(now, kind, dead)
 		end
 		warSynced = incoming
 	end
+end
+
+-- WAVES briefly parks a wasted character in the sky during the fade.
+-- Announce the native spawn after the script's placement handshake.
+function M.inTransit(mode)
+	if mode~=4 and mode~=5 then return false end
+	if not placement.round or placement.busy then return true end
+	local p=mem.playerPed()
+	if p==0 then return true end
+	local x,y,z=mem.pos(p)
+	return not x or z>2600 and math.abs(x-28)<40 and math.abs(y-28)<40
 end
 
 function M.step(now, inWorld, dead, loading, mode)

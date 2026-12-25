@@ -26,11 +26,19 @@ local last = {}         -- offset -> value last seen here
 local settleUntil, pollAt = 0, 0
 local live = false
 local wasIn = false
+local fields = {}
+local canAck, prepared, waiting = false, false, nil
 M.groups = {}
 
 function M.init(n) net = n end
 
+function M.newRound()
+	prepared, waiting, live, wasIn, pollAt = false, nil, false, false, 0
+end
+
 function M.reset()
+	M.newRound()
+	fields, canAck = {}, false
 	offs, world, last, M.groups = {}, {}, {}, {}
 	settleUntil, pollAt = 0, 0
 	live, wasIn = false, false
@@ -61,8 +69,8 @@ function M.onDef(rd, now)
 		groups[#groups + 1] = {name = name, base = base, count = count}
 	end
 	if rd.bad then return end
-	offs, world, last, M.groups = {}, {}, {}, {}
-	settleUntil, pollAt, live, wasIn = 0, 0, false, false
+	M.reset()
+	canAck = rd:left() > 0 and bit.band(rd:u8(), 8) ~= 0
 	local here = scmSize()
 	if here ~= size then
 		log(string.format('общий мир выключен: main.scm %d байт, сервер знает %d', here, size))
@@ -70,36 +78,53 @@ function M.onDef(rd, now)
 	end
 	M.groups = groups
 	for _, g in ipairs(groups) do
-		for i = 0, g.count - 1 do offs[#offs + 1] = g.base + i * 4 end
+		for i = 0, g.count - 1 do
+			local off = g.base + i * 4
+			offs[#offs + 1] = off
+			fields[off] = g.name
+		end
 	end
 	M.settle(now)
 end
 
+local function applicable(off, v)
+	local name = fields[off]
+	if not name then return false end
+	if v > 0 and (name == 'trader.model' or name == 'park.model' or name:match('^camp%.model')) then
+		return mem.available(v)
+	end
+	return true
+end
+
 function M.onState(rd, now)
 	local flags, n = rd:u8(), rd:u16()
-	if rd.bad then return end
+	if rd.bad or rd:left() ~= 8*n then return end
+	if bit.band(flags, 8) ~= 0 then waiting = nil end
 	if bit.band(flags, 1) ~= 0 then world, last = {}, {} end
 	if bit.band(flags, 4) ~= 0 then
 		world, last = {}, {}
 		M.settle(now)
 	end
-	local g = (live or wasIn) and mem.scmBase() ~= 0 and globals()
+	local g = (live or wasIn or prepared) and mem.scmBase() ~= 0 and globals()
 	for _ = 1, n do
 		local off, v = rd:u32(), rd:i32()
 		if rd.bad then return end
-		world[off] = v
-		if g then
-			g[off / 4] = v
-			if live then last[off] = v end
+		if applicable(off, v) then
+			world[off] = v
+			if g then
+				g[off / 4] = v
+				if live or prepared then last[off] = v end
+			end
 		end
 	end
 end
 
-local function send(flags, list)
+local function send(flags, list, barrier)
 	local i = 1
 	while i <= #list do
 		local j = math.min(#list, i + 139)
-		local w = P.writer(16 + (j - i + 1) * 8):u8(flags):u16(j - i + 1)
+		local extra = barrier and j == #list and 8 or 0
+		local w = P.writer(16 + (j - i + 1) * 8):u8(flags + extra):u16(j - i + 1)
 		for k = i, j do w:u32(list[k][1]):u32(list[k][2]) end
 		net:sendReliable(P.STATE, w:string())
 		i = j + 1
@@ -129,6 +154,36 @@ local function seeds(g)
 	return out
 end
 
+-- GMD_SRV is at the native spawn point, before CAMP and TRADER.
+-- Apply the roster while no local handles exist. For a populated world
+-- this is a single pass, with no round trip. A genuinely new world first
+-- resolves concurrent random seeds on the reliable channel.
+function M.prepare(now)
+	if #offs == 0 or mem.scmBase() == 0 then return true end
+	if not prepared then
+		prepared = true
+		local g = globals()
+		local have = 0
+		for _, off in ipairs(offs) do
+			local v = world[off]
+			if v ~= nil then
+				g[off / 4] = v
+				have = have + 1
+			end
+			last[off] = v
+		end
+		local seed = seeds(g)
+		if #seed > 0 then
+			if canAck then waiting = now + 4200 end
+			send(1, seed, canAck)
+		end
+		log(string.format('=== ZAMP: pre-spawn world=%d seed=%d', have, #seed))
+	end
+	if waiting and now < waiting then return false end
+	waiting = nil
+	return true
+end
+
 -- dead: the local player is dead, the run is about to start over.
 function M.step(now, inWorld, dead)
 	if #offs == 0 then return end
@@ -138,7 +193,13 @@ function M.step(now, inWorld, dead)
 	end
 	if not wasIn or dead then
 		wasIn = true
-		M.settle(now)
+		if prepared and not dead then
+			-- No eight-second blind spot for a trader death or car taken
+			-- on entry. Values used during generation are authoritative.
+			live, settleUntil = true, 0
+		else
+			M.settle(now)
+		end
 	end
 	if now < pollAt then return end
 	pollAt = now + POLL_MS

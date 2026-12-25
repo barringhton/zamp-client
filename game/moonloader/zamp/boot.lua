@@ -53,6 +53,27 @@ function M.pollScripts()
 	if active then released=false end
 end
 
+-- Hud System.txt remembers the previous armour in 9@ across each of its
+-- three frame waits. On a load the temporary starting roll is not damage.
+-- Reset the baseline only at those waits, for the current player's HUD.
+function M.restoreArmour(pp,value)
+	local addr=pp+mem.P_ARMOUR
+	mem.wf32(addr,value)
+	local base=mem.scmBase()
+	if base==0 then return end
+	local s=mem.u32(mem.ACTIVE_SCRIPTS)
+	for n=1,4000 do
+		if s==0 then break end
+		local ip=mem.u32(s+0x14)-base
+		if (ip==0x10e016 or ip==0x11e65c or ip==0x11e7f6)
+			and mem.u32(s+0x3c+27*4)==addr and ffi.string(ffi.cast('const char*',s+8),7):lower()=='hud_sys' then
+			mem.wf32(s+0x3c+9*4,value)
+			return
+		end
+		s=mem.u32(s)
+	end
+end
+
 local function startScene(x,y,z)
 	return z>1000 and math.abs(x-1378)<60 and math.abs(y+3932)<60
 end

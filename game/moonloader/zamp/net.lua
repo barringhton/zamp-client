@@ -232,6 +232,12 @@ function Net:poll(out)
 				local seq = b[4] + b[5] * 256
 				local ack = b[6] + b[7] * 256
 				local bits = ffi.cast('uint32_t*', b + 8)[0]
+				if bits~=0 and (not self.ackSeq or delta(ack,self.ackSeq)>0) then
+					if self.ackAt and self.heardAt-self.ackAt>1300 then
+						self.rideRecoverUntil=self.heardAt+420
+					end
+					self.ackAt,self.ackSeq=self.heardAt,ack
+				end
 				self:applyAck(ack, bits)
 				local payload = ffi.string(b + P.HDR, n - P.HDR)
 				if typ == P.KICK or (b[2] ~= P.VERSION and typ ~= P.KICK) then

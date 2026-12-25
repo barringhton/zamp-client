@@ -34,6 +34,10 @@ namespace Zamp
 			return command;
 		}
 
+		static Patch OpenCommon(int at) {
+			return new Patch(at, new byte[]{4,0,2,0xb8,0xc2,4,0}, Call(NativeScript.ZMP_OPEN_COMMON));
+		}
+
 		static byte[] CreateThread(int ip) {
 			// 004F with a label and the end-of-arguments marker.
 			return new byte[]{0x4f,0,1,(byte)ip,(byte)(ip>>8),(byte)(ip>>16),(byte)(ip>>24),0};
@@ -71,6 +75,16 @@ namespace Zamp
 			// RND_CAM also started ZOM_CRE. Keep that responsibility once
 			// per game, without the menu camera or its background traffic.
 			new Patch(0x42779,CreateThread(0x310bde),CreateThread(NativeScript.ZMP_ZOMBIES)),
+			// CAMP (81.9e, Camp System.txt lines 1416, 1728, 1866, 1877,
+			// 2062, 2070) reopens spawns every frame just outside a safe zone.
+			// Consult the server role in that frame, before ZOMBSYS runs.
+			OpenCommon(0x1b296a), OpenCommon(0x1b304e), OpenCommon(0x1b3342),
+			OpenCommon(0x1b3369), OpenCommon(0x1b3780), OpenCommon(0x1b37a0),
+			// Hold opens both switches when each new wave starts.
+			OpenCommon(0xc32ee),
+			new Patch(0xc32f5,new byte[]{4,0,2,0x18,0xd7,4,0},Call(NativeScript.ZMP_OPEN_SPECIAL)),
+			Redirect(0x20beee,new byte[]{0x3c,8,2,0x60,0xbb,3,4,0,3,5,0,3,6,0},NativeScript.ZMP_TANK_IMPULSE),
+			Redirect(0x20bf6d,new byte[]{0x3c,8,2,0x60,0xbb,3,4,0,3,5,0,3,6,0},NativeScript.ZMP_TANK_IMPULSE),
 			new Patch(0x97532,new byte[]{0xd6,0,4,0,0x38,0,2,0x10,0xc3,4,1},Jump(0x97720)),
 			new Patch(0x4604b,Call(0x6a918),Call(NativeScript.ZMP_WAR_CHOOSE)),
 			// The server runs the original four-survivor mutation. Use the
@@ -375,9 +389,39 @@ namespace Zamp
 				Array.Copy(Jump(NativeScript.ZMP_FOOD),0,scm,0x12f932,7);
 				Array.Copy(Jump(NativeScript.ZMP_CAR_FOOD),0,scm,0x12faab,7);
 			}
+			if (mode==4 || mode==5) {
+				// Random Survivors Versus.txt, PEOPLE_SPAWN_CHECK. In both arenas
+				// every client runs the same PEPL_S slots. PANEL7 combines
+				// the original survivor check with the server role. Keep
+				// SAVESTATUS and the native WAIT loop intact.
+				const int people=0x312a5e;
+				if(!At(scm,people,new byte[]{0x42,0x80,2,8,0xc5,6,0,0,0,0,0x4d,0,1,0x4f,0x2a,0x31,0})) throw Mismatch(people);
+				Array.Copy(new byte[]{0x38,0,2,0x10,0xca,1,0,0,0,0},0,scm,people,10);
+				if (mode==4) {
+					// The native distance check fails while Versus places the
+					// respawning player in the sky, away from the arena.
+					const int far=0x314b73;
+					if (!At(scm,far,new byte[]{0x4d,0,1,5,0x6e,0x31,0})) throw Mismatch(far);
+					Array.Copy(BitConverter.GetBytes(NativeScript.ZMP_VRS_LIFE),0,scm,far+3,4);
+				}
+			}
 			if (mode==3) {
 				if (!At(scm,0x52043,new byte[]{0xc1,9,4,0,0x12,5,9})) throw Mismatch(0x52043);
 				Array.Copy(Jump(NativeScript.ZMP_HOLD),0,scm,0x52043,7);
+				// Single-player GMD_HLD pauses the timer and waits inside the
+				// warning loop. Show GAME103 and run its pickup/death checks,
+				// then recheck the boundary on the next normal game tick.
+				// One player outside the base cannot stall the team deadline.
+				foreach (int key in new int[]{0xc2fb7,0xc305f,0xc310e,0xc31c4,
+					0xc37ad,0xc3855,0xc3904,0xc39ba}) {
+					int loop=key+44;
+					int start=BitConverter.ToInt32(scm,loop+3);
+					if (start<key-48 || start>=key || !At(scm,key,System.Text.Encoding.ASCII.GetBytes("GAME103"))
+						|| !At(scm,start-4,new byte[]{0x96,3,4,1}) || !At(scm,loop,Jump(start))
+						|| !At(scm,loop+7,new byte[]{0x96,3,4,0,0xbe,0})) throw Mismatch(key);
+					scm[start-1]=0;
+					Array.Copy(Jump(loop+13),0,scm,loop,7);
+				}
 			}
 			// Match SALVAT's radio speech to its real eight-minute deadline.
 			for(int i=0x16d7a0;i<0x16d880;i++)

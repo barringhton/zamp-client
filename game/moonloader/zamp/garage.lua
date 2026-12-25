@@ -6,6 +6,7 @@ local bit = require 'bit'
 local P = require 'zamp.proto'
 local mem = require 'zamp.mem'
 local world = require 'zamp.world'
+local carCheck = require 'zamp.rides'
 local call = require('zamp.boot').call
 local weapons = require 'zamp.weapons'
 local ui = require 'zamp.ui'
@@ -119,7 +120,24 @@ end
 -- Check the installed map's vehicle list before any model request or
 -- creation. A train needs the rail script and cannot use CREATE_CAR.
 local cars,peds,specials={},{},{}
-local function loadModels()
+local loadedMap
+-- The United and Stories games load extra pedestrians through the limit
+-- adjuster. These are the [MINID, MAXID) ranges used by the native recruit
+-- generator in main.txt, plus the active character pack in the editor.
+local recruitPacks={
+	sa={file='otherskins.ini'},
+	iii={15850,15964,file='otherskins1.ini'},
+	vc={15599,15743,file='otherskins2.ini'},
+	lcs={15743,15848,file='otherskins4.ini'},
+	vcs={16791,16899,file='otherskins5.ini'}
+}
+local function loadModels(map)
+	cars,peds,specials={},{},{}
+	loadedMap=map
+	local pack=recruitPacks[map] or recruitPacks.sa
+	if pack[1] then
+		for id=pack[1],pack[2]-1 do peds[id]=true end
+	end
 	local dir=getGameDirectory()..'\\data\\'
 	local function read(file,fn)
 		local f=io.open(dir..file,'r')
@@ -140,12 +158,12 @@ local function loadModels()
 	local group
 	read('skins.ini',function(line)
 		group=line:match('^%[([%w_]+)%]') or group
-		if group=='LOCKED' or group=='SKINS' or group=='BODYTYPE' or group=='FEMALE' then
+		if group=='LOCKED' or group=='SKINS' or group and group:match('^BODYTYPE') or group=='FEMALE' then
 			local id=line:match('^%s*(%d+)%s*=')
 			if id then peds[tonumber(id)]=true end
 		end
 	end)
-	read('otherskins.ini',function(line)
+	read(pack.file,function(line)
 		local id=line:match('^%s*%d+%s*=%s*(%d+)')
 		if id then peds[tonumber(id)]=true end
 	end)
@@ -159,12 +177,13 @@ local function readSpecial(addr)
 	return specials[s:upper()] and s or ''
 end
 local function validPed(b,model,s)
-	if model>=296 and model<=299 and not specials[s:upper()] then return false end
+	if model>=296 and model<=299 then return specials[s:upper()] end
+	if not mem.available(model) then return false end
 	-- The installed New Survivors packs specify their real ranges
 	-- in NEWSKINS.ini, loaded by Additional Memory Changes.txt.
 	for off=0xbfd8,0xbfe0,8 do
 		local first,last=mem.i32(b+off),mem.i32(b+off+4)
-		if first>0 and model>=first and model<=last and call('isModelAvailable',model) then return true end
+		if first>0 and model>=first and model<=last then return true end
 	end
 	return peds[model] or model>=290 and model<=299
 end
@@ -228,7 +247,11 @@ local function saveCrew(w,b,i,m)
 			skin=readSpecial(b+0xcc04+8*(i-1))
 		end
 	end
-	w:u16(mem.model(p)):bytes(fixed(name,16)):bytes(fixed(skin,8))
+	local model=mem.model(p)
+	local h=mem.i32(b+0x39a0+4*(i-1))
+	local original=world.savedSkin(i,h,model)
+	if original then model,skin=original.model,original.special end
+	w:u16(model):bytes(fixed(name,16)):bytes(fixed(skin,8))
 	writePlace(w,t)
 	w:f32(number(mem.f32(p+mem.P_HEALTH),100000)):f32(number(mem.f32(p+mem.P_ARMOUR),10000))
 	w:u8(m.car):u8(m.seat)
@@ -303,7 +326,10 @@ local function saveCar(b,i,p)
 	w:f32(m[0]):f32(m[1]):f32(m[2]):f32(m[4]):f32(m[5]):f32(m[6])
 	w:f32(number(mem.f32(p+mem.V_HEALTH),100000,1)):f32(number(mem.f32(p+5),10000))
 	w:bytes(copyBytes(p+mem.V_COLOR,4)):bytes(copyBytes(p+0x438,2))
-	w:u8(number(mem.u32(p+mem.V_LOCK),10)):u8(bit.band(mem.u8(p+mem.V_FLAGS),0x50))
+	-- Bit zero is a ZA engine failure, distinct from a stopped engine.
+	-- Send it only to a server which negotiated the vehicle extension.
+	local broken=carCheck.enabled and bit.band(mem.u8(p+17),16)~=0
+	w:u8(number(mem.u32(p+mem.V_LOCK),10)):u8(bit.band(mem.u8(p+mem.V_FLAGS),0x50)+(broken and 1 or 0))
 	w:u8(mem.u8(p+0x10)):u8(bit.band(mem.u8(p+4),2)/2)
 	w:u8(auto and mem.u8(p+0x5a4) or 0)
 	for j=0,3 do
@@ -410,7 +436,7 @@ local function snapshot(b,player)
 end
 
 function M.save(net,version,base,ped,final)
-	if not M.active or M.blocked or mem.u8(ped+mem.E_AREA)~=0 then return end
+	if not M.active or M.blocked or world.crewAway() or mem.u8(ped+mem.E_AREA)~=0 then return end
 	local data=snapshot(base,ped)
 	if not final and data==M.last then return end
 	M.last=data
@@ -454,11 +480,12 @@ function M.receive(rd)
 	if not r.bad and r:left()==0 then M.received=v end
 end
 
-function M.reset(version,enabled)
+function M.reset(version,enabled,map)
 	M.active,M.last,M.seq,M.blocked,M.parked=enabled,nil,0,false,{}
+	world.savedSkins={}
 	M.v=M.received and M.received.version==version and M.received or nil
 	M.received,M.parts,M.since=nil,nil,nil
-	if enabled and not next(cars) then loadModels() end
+	if enabled and (loadedMap~=map or not next(cars)) then loadModels(map) end
 end
 
 local function closeToPlayer(player,i)
@@ -467,7 +494,7 @@ local function closeToPlayer(player,i)
 end
 local function preload(v)
 	for _,car in pairs(v.rides) do
-		if cars[car.model] then
+		if cars[car.model] and mem.available(car.model) then
 			call('requestModel',car.model)
 			for _,id in ipairs(car.upgrades) do
 				if id>=1000 and id<=1193 then call('requestVehicleMod',id) end
@@ -486,7 +513,19 @@ local function stageCrew(b,resume)
 		local g=b+4*(i-1)
 		mem.wi32(g+0x1b20,-1)
 		if i<=3 then mem.wi32(b+skins[i],0) end
-		if m and validPed(b,m.model,m.special) then
+		if m and not validPed(b,m.model,m.special) then
+			-- Never request an absent map model. Restore the actual crew
+			-- slot and possessions, preserving the original skin in saves.
+			ui.log('ZAMP: missing companion model '..m.model)
+			if peds[7] and mem.available(7) then
+				m.original={model=m.model,special=m.special}
+				m.model,m.special=7,''
+			else
+				v.crew[i],m=nil,nil
+				M.blocked=true
+			end
+		end
+		if m then
 			n=n+1
 			local p=resume and m.place or closeToPlayer(mem.playerPed(),i)
 			-- A seated pedestrian belongs at the car, not inside its mesh
@@ -507,10 +546,6 @@ local function stageCrew(b,resume)
 				end
 				putText(b+0xcc04+8*(i-1),m.special,8)
 			end
-		elseif m then
-			ui.log('ZAMP: missing companion model '..m.model)
-			v.crew[i]=nil
-			M.blocked=true
 		end
 	end
 	preload(v)
@@ -539,6 +574,8 @@ local function setVehicle(v,h,p)
 	for j=1,4 do mem.w8(p+mem.V_COLOR+j-1,v.colors[j]) end
 	mem.wf32(p+mem.V_HEALTH,v.hp)
 	mem.w32(p+mem.V_LOCK,v.lock)
+	-- C_SAVE and PARK_ENGINE both mark restored cars as already checked.
+	carCheck.applyChecks(p,bit.band(v.run,1)==1 and 7 or 3)
 	updateBits(p+mem.V_FLAGS,0x50,v.run)
 	mem.w8(p+0x10,v.flags)
 	updateBits(p+4,2,2*v.init)
@@ -572,7 +609,12 @@ local function attachGarage(b,i,v,h,p)
 	mem.wi32(g+0x919c,v.colors[1])
 	mem.wi32(g+0x91b4,v.colors[2])
 	mem.wi32(g+0x91cc,math.floor(v.hp))
-	mem.wi32(g+0x91e4,v.storage~=0 and 2 or 0)
+	-- C_SAVE uses 2 as a request to create motorcycle bags. On cars the
+	-- same field records fitted off-road wheels and must stay at 1.
+	local class=mem.u32(p+mem.V_CLASS)
+	local bike=class==9 or class==10
+	mem.wi32(g+0x943c,bike and 1 or 0)
+	mem.wi32(g+0x91e4,v.storage~=0 and (bike and 2 or 1) or 0)
 	mem.wi32(g+0x91fc,v.hydro)
 	mem.wi32(g+0x9214,bit.band(v.flags,2)/2)
 	mem.wi32(g+0x922c,bit.band(v.flags,64)/64)
@@ -587,7 +629,7 @@ local function attachGarage(b,i,v,h,p)
 end
 
 local function createRide(b,i,v)
-	if not cars[v.model] then return false end
+	if not cars[v.model] or not mem.available(v.model) then return false end
 	if not call('hasModelLoaded',v.model) then
 		call('requestModel',v.model)
 		call('loadAllModelsNow')
@@ -679,6 +721,10 @@ local function restore(b,resume)
 		local ptr,h=actor(b,i)
 		if ptr and mem.model(ptr)==m.model then
 			applyCrew(b,i,m,ptr,h)
+			if m.original then
+				m.original.handle=h
+				world.savedSkins[i]=m.original
+			end
 			team=team+1
 			if resume then
 				if m.car~=0 then
@@ -710,6 +756,7 @@ end
 function M.start(b,a)
 	if not M.active then return end
 	M.parked,M.last,M.since={},nil,nil
+	world.savedSkins={}
 	if not a.pending then
 		M.v=nil
 		M.blocked=false
@@ -744,6 +791,8 @@ function M.step(b,a,now)
 		end
 		if phase==6 and M.blocked then
 			ui.say(require('zamp.i18n').t('garage_incomplete'),0xffffb966)
+		elseif phase==6 and next(world.savedSkins) then
+			ui.say(require('zamp.i18n').t('garage_skin'),0xffffb966)
 		end
 		mem.wi32(b+stage,phase+1)
 		return true

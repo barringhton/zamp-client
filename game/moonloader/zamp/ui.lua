@@ -1127,7 +1127,8 @@ local function drawPlayerLabel(p,id,s,now,x,y,sw,sh,waves)
 	if p.afk then
 		local delta=now and p.afkSince and (now-p.afkSince)%4294967296 or 0
 		local sec=delta<2147483648 and math.floor(delta/1000) or 0
-		away=to1251(sec>=60 and i18n.t('afk_min',math.floor(sec/60),sec%60) or i18n.t('afk_sec',sec))
+		local state=p.paused and 'paused_' or 'afk_'
+		away=to1251(sec>=60 and i18n.t(state..'min',math.floor(sec/60),sec%60) or i18n.t(state..'sec',sec))
 		aw=width(small or font,away)
 	end
 	local scale=math.max(0.8,sh/1080)
@@ -1208,14 +1209,7 @@ function U.drawTags(players, ents, srvNow, mode)
 	-- 3D flag 0x40, OR special infected in crazy/versus/hold where ZA natively shows them).
 	-- Ordinary zombies/NPCs in survival/war/escape use minimap dots only, never 3D triangles.
 	local base = mem.scmBase()
-	local localInf = false
-	if base ~= 0 and (mem.i32(base + 49192) == 1 or mem.i32(base + 49188) == 1) then
-		local hasGun = false
-		for sl = 2, 6 do
-			if mem.i32(me + mem.P_WEAPONS + sl * mem.WEAPON_SIZE) > 0 then hasGun = true; break end
-		end
-		localInf = not hasGun
-	end
+	local localInf = mem.infected(base)
 	local spec3DMode = waves ~= nil
 	local placed = 0
 	for id, r in pairs(ents) do

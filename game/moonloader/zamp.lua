@@ -133,7 +133,7 @@ function account.draw()
 			if status>1 then
 				a.busy=false
 				if status==200 then
-					a.hello=P.writer(180):str(session.nick,48):u16(P.PROTO):str(i18n.get(),8):str(ffi.string(out),64):string()
+					a.hello=P.writer(180):str(session.nick,48):u16(P.PROTO):str(i18n.get(),8):str(ffi.string(out),64):u8(1):string()
 					a.page='wait'; a.waitSince=clock(); a.signup=false
 					return
 				end
@@ -269,7 +269,7 @@ function account.receive(rd)
 	local continuing=a.claim~=nil
 	a.extracted,a.claim=nil,nil
 	a.version,a.skin,a.saved=rd:u32(),rd:u16(),rd:u8()==1
-	garage.reset(a.version,account.hasGarage())
+	garage.reset(a.version,account.hasGarage(),info.map)
 	a.x,a.y,a.z=rd:f32(),rd:f32(),rd:f32()
 	a.hp,a.armour,a.active=rd:u16(),rd:u8(),rd:u8()
 	a.vitals,a.satiety,a.fatigue=rd:u8()==1,rd:f32(),rd:f32()
@@ -391,6 +391,7 @@ end
 -- Rescue carries equipment to a new location. Death uses the native loadout.
 function account.startRound(base)
 	local a=account
+	state.newRound()
 	if a.escape then a.escape.second,a.escape.nextRound=nil,nil end
 	a.roundWait=nil
 	mem.wi32(base+0xcb0c,0)
@@ -554,6 +555,10 @@ function account.step(now,dead)
 			a.startedAt=nil
 		end
 	end
+	if nativeSession(base) and mem.i32(base+0xcaf8)==10 then
+		if state.prepare(now) then mem.wi32(base+0xcaf8,3) end
+		return
+	end
 	if a.pending and nativeSession(base) and garage.step(base,a,now) then return end
 	if a.perksUntil and now>=a.perksUntil then
 		if base~=0 and info.auto==1 and mem.i32(base+0xe38c)==1 then mem.wi32(base+0xe38c,0) end
@@ -610,7 +615,7 @@ function account.step(now,dead)
 			if a.limit>0 and a.limit<=2000 then mem.wf32(pp+mem.P_MAXHP,a.limit) end
 			local hp=a.health>0 and a.health or a.hp>0 and a.hp or 100
 			mem.wf32(pp+mem.P_HEALTH,math.min(2000,hp))
-			mem.wf32(pp+mem.P_ARMOUR,math.min(2000,a.protection>0 and a.protection or a.armour))
+			boot.restoreArmour(pp,math.min(2000,a.protection>0 and a.protection or a.armour))
 			if account.hasGarage() then
 				local base=mem.scmBase()
 				local current=boot.call('getPlayerMoney',PLAYER_HANDLE)
@@ -753,6 +758,7 @@ end
 local function onPong(rd, now)
 	local t, srv = rd:u32(), rd:u32()
 	if rd.bad then return end
+	srv = require('zamp.motion').unwrap(srv, W.serverNow())
 	local rtt = (now % 4294967296) - t
 	if rtt < -2147483648 then rtt = rtt + 4294967296 end
 	if rtt < 0 or rtt > 5000 then return end
@@ -1117,6 +1123,10 @@ local function dispatch(typ, payload, now)
 	elseif typ == P.NEW then W.onNew(rd)
 	elseif typ == P.DEL then W.onDel(rd)
 	elseif typ == P.BIND then W.onBind(rd)
+	elseif typ == P.SEAT then W.onSeat(rd)
+	elseif typ == P.POPULATION then W.population(rd:u8())
+	elseif typ == P.AIR then W.onAir(rd)
+	elseif typ == P.TAKEN_PICKUPS then W.takenPickups(rd)
 	elseif typ == P.OWNER then W.onOwner(rd)
 	elseif typ == P.HIT then W.onHit(rd)
 	elseif typ == P.TAKE then W.onTake(rd)
@@ -1148,10 +1158,12 @@ local function dispatch(typ, payload, now)
 	elseif typ == P.INV then inv.onInv(rd)
 	elseif typ == P.GIVE then inv.onGive(rd,W.myId())
 	elseif typ == P.MATCH then
-		if not relaunchAt then match.onMatch(rd, now) end
+		if not relaunchAt then match.onMatch(rd, now, W.serverNow()) end
 	elseif typ == P.AFK then
 		local id, afk, since = rd:u16(), rd:u8(), rd:u32()
-		if not rd.bad and W.setAfk then W.setAfk(id, afk ~= 0, since) end
+		local stopped=afk
+		if rd:left()>0 then stopped=rd:u8() end
+		if not rd.bad and W.setAfk then W.setAfk(id, afk ~= 0, since, stopped ~= 0) end
 	elseif typ == P.MODE then
 		local mode,map,kind = rd:str(),rd:str(),rd:u8()
 		if not rd.bad then checkMode(mode,map,kind,now,true) end
@@ -1183,13 +1195,18 @@ local function pump(now)
 	end
 end
 
-local function ping(now, pausedFlag)
+local function ping(now, pausedFlag, focusLost)
 	lastPing = now
 	local flags = 0
-	if pausedFlag or boot.menuOn() then flags = flags + 1 end
+	local stopped=pausedFlag or boot.menuOn() or false
+	if stopped~=W.pauseSent then W.pauseRepeat=now+180 end
+	W.pauseSent=stopped
+	if stopped then flags = flags + 1 end
 	if lastActiveAt > 0 and now - lastActiveAt > AFK_IDLE_MS then flags = flags + 2 end
 	if W.live and not W.dead() and flags % 2 == 0 then flags = flags + 4 + W.specialSlots() * 8 end
-	net:send(P.PING, P.writer(8):u32(math.floor(now) % 4294967296):u16(pingMs):u8(flags):u8(0x80):string())
+	local data=P.writer(9):u32(math.floor(now) % 4294967296):u16(pingMs):u8(flags):u8(0x80)
+	if focusLost then data:u8(1) end
+	net:send(P.PING,data:string())
 end
 
 -- Keep brief key taps between two game updates. Continuous input, bindings
@@ -1208,6 +1225,9 @@ local function panelEvent(msg,key,flags)
 		return
 	end
 	if bit.band(flags or 0,0x40000000)~=0 then return end
+	if (key==vk.VK_F or key==13) and W.live and not ui.panelOpen() and not boot.showroom() then
+		W.driverKey()
+	end
 	-- Keep even a G tap that starts and ends between two game frames.
 	if key==vk.VK_G and W.live and not ui.panelOpen() and not boot.showroom() then
 		account.passengerAt=clock()
@@ -1265,6 +1285,16 @@ end
 
 function onWindowMessage(msg, wparam, lparam)
 	if not net then return end
+	-- WM_KILLFOCUS / WM_ACTIVATEAPP may be the last message before a
+	-- fullscreen game stops drawing. A running client cancels the hint
+	-- on its very next simulation sample, including background play.
+	if welcomed and W.live and not kicked and (msg==8 or (msg==28 and wparam==0)) then
+		local now=clock()
+		if not W.lastFocusHint or now-W.lastFocusHint>200 then
+			W.lastFocusHint,W.resendPlayer=now,true
+			pcall(ping,now,true==W.pauseSent,true)
+		end
+	end
 	if account.page and not kicked then
 		if boot.menuOn() and (wparam==27 or wparam==13) then return end
 		account.input(msg,wparam)
@@ -1368,7 +1398,7 @@ function onD3DPresent()
 		-- While paused (Alt-Tab or Esc menu), main() stops running: keep ACKing
 		-- reliable messages and buffering them for main(), dropping transient
 		-- unreliable packets. Keep the latest clock and all membership changes.
-		if paused and mainAt > 0 and now - mainAt > 500 then
+		if paused and mainAt > 0 then
 			for k = #tmpInbox, 1, -1 do tmpInbox[k] = nil end
 			net:poll(tmpInbox)
 			for i = 1, #tmpInbox do
@@ -1382,7 +1412,13 @@ function onD3DPresent()
 					local transient = false
 					if t == P.EVENT and #m[2] >= 3 then
 						local ev = m[2]:byte(3)
-						transient = (ev == P.EV_SHOT or ev == P.EV_EXPLOSION or ev == P.EV_THROW)
+						transient = ev==P.EV_SHOT or ev==P.EV_EXPLOSION or ev==P.EV_THROW
+							or ev==P.EV_CARACT or ev==P.EV_SOUND3D or ev==P.EV_FLIGHT
+							or ev==P.EV_IMPACT or ev==P.EV_GROUND_FIRE or ev==P.EV_FIRE
+					elseif t == P.HIT then
+						transient=P.reader(m[2]):u32()==W.myId()
+					elseif t == P.SEAT then
+						transient=m[2]:byte(1)==4
 					end
 					if not transient and #pausedInbox < 4096 then
 						pausedInbox[#pausedInbox + 1] = m
@@ -1391,7 +1427,16 @@ function onD3DPresent()
 			end
 			net:service()
 		end
-		if now - lastPing > 1000 then ping(now, paused) end
+		-- Present keeps running while the native arena loads. Preserve
+		-- acknowledgements but do not hand the game to a different host
+		-- during this short gap between scripts. Esc still pauses at once.
+		local loadingArena=okL and loading and not menuOn and (info.auto==4 or info.auto==5)
+			and now-mainAt<3500
+		local reportPause=paused and not loadingArena
+		if W.pauseSent~=reportPause or now-lastPing>1000 or (W.pauseRepeat and now>=W.pauseRepeat) then
+			W.pauseRepeat=nil
+			ping(now, reportPause)
+		end
 	end
 end
 
@@ -1549,7 +1594,7 @@ function main()
 					pcall(match.onWorldRestart)
 				end
 				wasMainRunning = mainOn
-				W.setLive(account.ready and boot.inWorld() and not W.dead() and not boot.loading(now / 1000))
+				W.setLive(account.ready and boot.inWorld() and (not W.dead() or W.arenaLife()) and not boot.loading(now / 1000))
 			end
 			stage = 'pump'
 			pump(now)
@@ -1565,7 +1610,7 @@ function main()
 				fixes.step(now)
 				pcall(rules.step, now)
 				local pingEvery = #pongs < 4 and 250 or 1000
-				if now - lastPing > pingEvery then ping(now) end
+				if now - lastPing > pingEvery or (W.pauseSent and not boot.menuOn()) then ping(now) end
 				local dead = W.dead()
 				if account.ready and account.hasRescue() then pcall(W.watchEscape) end
 				account.step(now,dead)
@@ -1578,7 +1623,13 @@ function main()
 				ok, err = pcall(match.step, now, inWorld, dead, loading, info.auto)
 				if not ok then ui.log('матч: ' .. tostring(err)) end
 				stage = 'world'
-				if inWorld then
+				-- The spawners run during the native fade and crew restore,
+				-- before the profile is marked ready for movement.
+				if account.pending or account.ready then
+					pcall(W.spawnGate,now)
+					if W.loadingLoot then W.applyTakenPickups() end
+				end
+				if inWorld and not match.inTransit(info.auto) then
 					W.frame(now)
 					pcall(names.step, W.players, W.ents)
 				end
@@ -1627,8 +1678,8 @@ function main()
 			account.passengerAt=nil
 			if g and now-g<250 and welcomed and W.live and not account.page and boot.inWorld()
 				and not ui.typing() and not ui.panelOpen() and not boot.menuOn() and windowFocused() then
-				local ok, err = pcall(seat.enter, function(text) ui.say(text, 0xFFFFC060) end)
-				if not ok then ui.log('G: ' .. tostring(err)) end
+				local ok, car, index = pcall(seat.enter, function(text) ui.say(text, 0xFFFFC060) end)
+				if ok then W.passenger(car,index) else ui.log('G: ' .. tostring(car)) end
 			end
 		end
 	end

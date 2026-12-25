@@ -31,7 +31,7 @@ local function info(w)
 		c = false
 		if p and p > 0x10000 then
 			local m, s = mem.i32(p + 0x0C), mem.i32(p + 0x14)
-			if m < 300 or m > 40000 then m = 0 end
+			if m < 300 or not mem.available(m) then m = 0 end
 			if s < 0 or s > 12 then s = -1 end
 			local range = mem.f32(p + 8)
 			if not (range > 1 and range < 1000) then range = 50 end
@@ -125,7 +125,7 @@ local function animReady(w)
 end
 
 local function loaded(model, w)
-	if not model or model < 300 or model > 40000 then return false end
+	if not model or model < 300 or model >= 20000 then return false end
 	if w and not animReady(w) then return false end
 	local ok = call('hasModelLoaded', model)
 	if ok == true or ok == 1 then return true end
@@ -273,9 +273,12 @@ function M.giveTo(handle, pp, w, ammo)
 			call('requestAnimation', ai.name)
 		end
 	end
-	if not (call('hasModelLoaded', model) == true or call('hasModelLoaded', model) == 1) then
+	local ready = call('hasModelLoaded', model)
+	if ready ~= true and ready ~= 1 then
 		call('requestModel', model)
 		call('loadAllModelsNow')
+		ready = call('hasModelLoaded', model)
+		if ready ~= true and ready ~= 1 then return false end
 	end
 	local ft = M.fireType(w)
 	if not ammo or ammo <= 0 then

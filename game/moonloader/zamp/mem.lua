@@ -96,6 +96,15 @@ M.PH_LIGHT = 0x12C
 
 function M.model(e) return M.u16(e + M.E_MODEL) end
 
+-- 81.9e uses DFF ids 0..19999. The remaining stream entries are TXD,
+-- COL, IPL etc. A gap inside a map's ped range is normal. Like 07DE in
+-- RANDOM_MODEL_CAMP_RESPAWN, check the installed game before requesting it.
+function M.available(id)
+	if not id or id < 0 or id >= 20000 then return false end
+	local ok, yes = pcall(isModelAvailable or isModelInCdimage, id)
+	return ok and (yes == true or yes == 1)
+end
+
 function M.matrix(e)
 	local m = M.u32(e + M.E_MATRIX)
 	if m == 0 then return nil end
@@ -318,13 +327,24 @@ function M.scmBase()
 	return 0xA49960
 end
 
+-- INF_SIDE is switched by INF_WVS before either team starts. The
+-- adjacent GAMEMODE_WAR flag and empty weapon slots say nothing about it.
+function M.versus(base)
+	return base~=0 and M.i32(base+0xc028)==1
+end
+
+function M.infected(base)
+	return M.versus(base) and M.i32(base+0xc474)==1
+end
+
 -- Natives
 M.generateDamageEvent = ffi.cast('void (__cdecl*)(uintptr_t, uintptr_t, int, int, int, int)', 0x73A530)
 M.blendAnimation = ffi.cast('uintptr_t (__cdecl*)(uintptr_t, int, int, float)', 0x4D4610)
 M.setAnimTime = ffi.cast('void (__thiscall*)(uintptr_t, float)', 0x4CEA80)
 M.addWeaponModel = ffi.cast('void (__thiscall*)(uintptr_t, int)', 0x5E5ED0)
-M.updateRW = ffi.cast('void (__thiscall*)(uintptr_t)', 0x532B00)
-M.updateRwFrame = ffi.cast('void (__thiscall*)(uintptr_t)', 0x532B20)
+local updateRwMatrix = ffi.cast('void (__thiscall*)(uintptr_t)', 0x446F90)
+local updateRwFrame = ffi.cast('void (__thiscall*)(uintptr_t)', 0x532B00)
+local updateRpHAnim = ffi.cast('void (__thiscall*)(uintptr_t)', 0x532B20)
 M.getTaskJetPack = ffi.cast('uintptr_t (__thiscall*)(uintptr_t)', 0x601110)
 
 function M.hasJetpack(ped)
@@ -333,9 +353,14 @@ function M.hasJetpack(ped)
 end
 
 function M.syncRW(e)
-	if M.u32(e + M.E_CLUMP) ~= 0 then
-		M.updateRW(e)
-		M.updateRwFrame(e)
+	local rw = M.u32(e + M.E_CLUMP)
+	if rw < 0x10000 then return end
+	updateRwMatrix(e)
+	updateRwFrame(e)
+	-- A gate or a loose object often has a single RpAtomic. Only a
+	-- character clump has the skin hierarchy used for the copied pose.
+	if M.u8(rw) == 2 and bit.band(M.u8(e + 0x36), 7) == 3 then
+		updateRpHAnim(e)
 	end
 end
 -- CTheScripts::StartNewScript(ip) -> CRunningScript*; locals at +0x3C,

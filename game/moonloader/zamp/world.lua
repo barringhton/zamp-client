@@ -6,6 +6,11 @@
 local ffi = require 'ffi'
 local bit = require 'bit'
 local P = require 'zamp.proto'
+local motion = require 'zamp.motion'
+local rides = require 'zamp.rides'
+local effects = require 'zamp.effects'
+local gates = require 'zamp.gates'
+local versus = require 'zamp.versus'
 local mem = require 'zamp.mem'
 local weapons = require 'zamp.weapons'
 local aggro = require 'zamp.aggro'
@@ -15,7 +20,7 @@ local seats = require 'zamp.seat'
 local group = require 'zamp.group'
 local log = require('zamp.ui').log
 
-local W = {}
+local W = {onSeat=rides.message, driverKey=rides.press, passenger=rides.passenger}
 
 local KIND = 16777216
 local BASE_HP = 10000      -- copies stay at this health; drops are hits
@@ -34,7 +39,8 @@ local byPtr = {}           -- entity pointer -> rec
 local copyPtr = {}         -- pointers of copies, never scanned as ours
 local players = {}         -- player id -> {nick, color}
 local stats = {sent = 0, recv = 0, copies = 0, mine = 0}
-local zh = {IN_INT = 55908, CURR_AREA = 0xB72914, guest = false, lastArea = nil}
+local zh = {CURR_AREA=0xB72914, gates={0xC2B8,0xD718}, wave={0xC9FC,0xCA0C}, stop=0,
+	special={0xc27c,0xc274,0xc280,0xc278}} -- Tank, Hunter, Charger, Witch
 local pvp = {hostile = {}, taskAt = {}, dmg = {}, MS = 60000, HOLD = 50872, CRAZY = 50876}
 local proj = {
 	INFO = 0xC891A8, OBJ = 0xC89110, N = 32, SIZE = 0x24,
@@ -42,8 +48,10 @@ local proj = {
 	sound = ffi.cast('void (__thiscall*)(uintptr_t, int, int, uintptr_t)', 0x506F40),
 	bone = ffi.cast('void (__thiscall*)(uintptr_t, float*, int, bool)', 0x5E4280),
 	addImpact = ffi.cast('void (__thiscall*)(uintptr_t, float*, float*, int, int, float)', 0x49F3D0),
-	openDoor = ffi.cast('void (__thiscall*)(uintptr_t, float)', 0x6F4790),
-	updateDoor = ffi.cast('void (__thiscall*)(uintptr_t, int, int)', 0x6B1600),
+	-- The automobile method updates the model's actual hinge and frame.
+	-- Network corrections are silent. Native tasks supply the sound.
+	setDoorAngle = ffi.cast('void (__thiscall*)(uintptr_t, uintptr_t, int, int, float, bool)', 0x6A6AE0),
+	doorNodes = {[0]=16,17,10,8,11,9},
 	extFire = ffi.cast('void (__thiscall*)(uintptr_t)', 0x5393F0),
 	bonePos = ffi.new('float[3]'),
 	THROWN = {
@@ -53,7 +61,6 @@ local proj = {
 	},
 	EXPLOSION = 51, seen = {}, satchels = {}, dir = ffi.new('float[3]'),
 	a3d = nil, a3dSent = {}, carBlips = {}, pedBlips = {}, blipAt = 0,
-	expSeen = {}, expRemote = {}, fireSeen = {}, fireRemote = {}, fireAt = 0,
 	NAMED = {
 		{'PED', 'HUNTER_attack'}, {'PED', 'HUNTER_run'}, {'PED', 'HUNTER_walk'},
 		{'PED', 'FALL_skyDive'}, {'PED', 'FLOOR_hit'}, {'PED', 'getup'},
@@ -71,7 +78,6 @@ local proj = {
 		{'FOOD', 'EAT_Burger'}, {'VENDING', 'VEND_Drink2_P'}, {'MEDIC', 'CPR'},
 	},
 	namedByHash = nil, namedHashes = nil, carActAt = 0,
-	gateHome = {}, gateLast = {}, gateRemoteAt = {}, gateScanAt = 0,
 	mode = 'survival', localBlipAt = 0,
 }
 local pendingDel = {}
@@ -119,6 +125,9 @@ local function truthy(v) return v == true or v == 1 end
 
 function W.init(n, c)
 	net, clock = n, c
+	rides.init(W,n,c)
+	effects.init(W,n,c,proj)
+	gates.init(W,n,c)
 	camp.init(n)
 	local ok, a3d = pcall(require, 'zamp.audio3d')
 	if ok and type(a3d) == 'table' then
@@ -127,12 +136,67 @@ function W.init(n, c)
 	end
 end
 
+-- ZOMBSYS and the four special threads test their own 'not spawn'
+-- globals for zero. Native scripts write only 0 or 1. Reserve 2 while
+-- suspended so we never undo a native 1 (wave break, mission or cutscene).
+function zh.apply()
+	local base=mem.scmBase()
+	if base==0 then return end
+	for i,off in ipairs(zh.gates) do
+		local addr=base+off
+		local v=mem.i32(addr)
+		local stop=(zh.quiet or bit.band(zh.stop,i)~=0) and mem.u8(zh.CURR_AREA)==0
+		-- CAMP and Hold can reopen the switch inside the same script
+		-- tick as ZOMBSYS. Their native calls read these reserved rows.
+		local nextGate=stop and 2 or 0
+		if mem.i32(base+zh.wave[i])~=nextGate then mem.wi32(base+zh.wave[i],nextGate) end
+		if stop then
+			if v==0 then mem.wi32(addr,2) end
+		elseif v==2 then mem.wi32(addr,0) end
+	end
+	if proj.mode=='crazy' or proj.versus then
+		-- Let each native special pool refill once its last actor from
+		-- the former host is gone. Keep script-owned switches intact.
+		for i,off in ipairs(zh.special) do
+			local held=bit.band(zh.stop,bit.lshift(8,i))~=0
+			local v=mem.i32(base+off)
+			if held and v==0 then mem.wi32(base+off,2)
+			elseif not held and v==2 then mem.wi32(base+off,0) end
+		end
+		local stop=zh.quiet or bit.band(zh.stop,4)~=0
+		local block=(zh.quiet or bit.band(zh.stop,8)~=0 or mem.f32(base+0xc508)==0) and 2 or 0
+		if mem.i32(base+0xca10)~=block then mem.wi32(base+0xca10,block) end
+		if proj.versus then return end
+		-- A_HUNT checks NOTSPAWN_ETC before advancing its timer. Its own
+		-- value 1 belongs to the mission and must outlive a role change.
+		local v=mem.i32(base+0xd2a4)
+		if stop and v==0 then mem.wi32(base+0xd2a4,2)
+		elseif not stop and v==2 then mem.wi32(base+0xd2a4,0) end
+	end
+end
+
+function W.population(flags)
+	zh.managed=flags~=nil
+	zh.stop=bit.band(flags or 0,255)
+	if not zh.managed then zh.quiet,zh.resumeAt,zh.paused=nil,nil,nil end
+	stats.zoneHost=zh.stop==0
+	zh.apply()
+end
+
+function W.spawnGate(now)
+	if not W.live then gates.tick(now,pingMs,true) end
+	if not zh.managed then return end
+	-- A peer may already be simulating the old crowd. Let authority and
+	-- population messages arrive before waking up another set of slots.
+	if zh.paused or net.heardAt and now-net.heardAt>1800 then zh.resumeAt=now+450 end
+	zh.quiet=zh.resumeAt and now<zh.resumeAt
+	zh.apply()
+end
+
 function W.setId(id)
 	myId = id
-	if id == 0 and zh and zh.guest then
-		zh.guest = false
-		if mem.u8(zh.CURR_AREA) == 0 then pcall(mem.wi32, mem.scmBase() + zh.IN_INT, 0) end
-	end
+	W.arriving=id~=0
+	if id==0 then W.population(nil) end
 end
 function W.myId() return myId end
 
@@ -143,7 +207,10 @@ local spec = {ARRAYS = {0x4198, 0x4588, 0x45DC, 0x4828}, COLS = {0xFF4500FF, 0xF
 function W.setOffset(off) offset = off end
 function W.setPing(ms) pingMs = ms or 0 end
 function W.serverNow() return clock() + offset end
-function W.setMode(m) proj.mode = type(m) == 'string' and m:lower() or 'survival' end
+function W.setMode(m)
+	proj.mode = type(m) == 'string' and m:lower() or 'survival'
+	proj.versus = proj.mode:match('^versus')~=nil
+end
 
 -- In survival* and escape*, show ALL NPCs on the minimap (zombies, special infected,
 -- hostile humans, squadmates — both local and remote). In wave/battle modes (crazy,
@@ -244,20 +311,56 @@ end
 -- Generic group-0 locomotion anim IDs (idle, walk, run, sprint); combat/attack
 -- and custom/named ZA animations (e.g. HUNTER_attack, FLOOR_hit, tank_throw,
 -- charger_run, WITCH_run, zombie_run1..3) must always take priority over locomotion.
+-- Names are stable across ZA models, while GTA's numeric animation
+-- groups can differ between clients. Use the same multipliers as ZOMBSYS.
+function proj.paceFor(id)
+	if id>=23 and id<=25 then return 0xBCAC end
+	if id>=26 and id<=31 then return 0xBCB0 end
+	if id>=32 and id<=34 or id==17 then return 0xBCB4 end
+end
+
+function proj.zombieCombat(r,last)
+	-- A generic createChar uses standard punches. 81.9e uses the three
+	-- FightB swings, style 5, six moves. Apply this before the first task.
+	local h=r.handle
+	call('giveMeleeAttackToChar',h,5,6)
+	call('setCharAllowedToDuck',h,false)
+	local b=mem.scmBase()
+	if b==0 then return end
+	local rate=mem.i32(b+0xBD5C)
+	if rate>0 and rate<=999 then call('setCharShootRate',h,rate) end
+	local a=last and last.a
+	local off=a and a.group==-2 and proj.paceFor(a.id)
+	local speed=off and mem.f32(b+off)
+	r.pace=(speed and speed>0 and a.speed and a.speed>0) and math.min(1.4,math.max(0.8,a.speed/speed)) or 1
+end
+
 local function pickAnims(ptr)
 	proj.initNamedAnims()
 	mem.anims(ptr, anims)
 	local a, b, ap, bp
+	local r=byPtr[ptr]
+	local pace=r and r.inherited and r.pace
+	local base=pace and mem.scmBase()
 	for _, x in ipairs(anims) do
 		if x.blend > 0.05 then
 			local nid = x.hash and x.hash ~= 0 and proj.namedByHash[x.hash]
 			if nid then
 				x.group, x.id = -2, nid
+				local off=pace and proj.paceFor(nid)
+				if off and base~=0 then
+					local speed=mem.f32(base+off)*pace
+					if speed>0.1 and speed<=4 and math.abs(x.speed-speed)>0.01 then
+						x.speed=speed
+						mem.wf32(x.ptr+0x24,speed)
+					end
+				end
 			end
 			if x.id >= 0 and (x.group >= 0 or x.group == -2) then
 				local pr = x.blend
 				if x.delta < 0 then pr = pr - 100 end
-				if x.group == -2 then pr = pr + 90
+				if nid and (nid>=32 and nid<=34 or nid==12 or nid==1) then pr=pr+115
+				elseif x.group == -2 then pr = pr + 90
 				elseif x.group > 0 or x.id < 118 or x.id > 126 then pr = pr + 50 end
 				if x.delta > 0 then pr = pr + 10 end
 				if bit.band(x.flags, 0x10) == 0 then
@@ -322,16 +425,7 @@ local function pedBlob(ptr, isPlayer)
 	local dby = car ~= 0 and seats.driveByTask(ptr)
 	if dby then flags = flags + DRIVEBY_FLAG end
 	if bit.band(pf, 0x04000000) ~= 0 then flags = flags + 64 end
-	if isPlayer then
-		local base = mem.scmBase()
-		if base ~= 0 and (mem.i32(base + 49192) == 1 or mem.i32(base + 49188) == 1) then
-			local hasGun = false
-			for sl = 2, 6 do
-				if mem.i32(ptr + mem.P_WEAPONS + sl * mem.WEAPON_SIZE) > 0 then hasGun = true; break end
-			end
-			if not hasGun then flags = flags + 128 end
-		end
-	end
+	if isPlayer and mem.infected(mem.scmBase()) then flags=flags+128 end
 	hp = math.max(0, math.min(65535, math.floor(hp + 0.5)))
 	ar = math.max(0, math.min(255, math.floor(ar + 0.5)))
 	w:u32(carId):u8(seat):u16(hp):u8(ar):u8(flags)
@@ -438,7 +532,8 @@ local function vehBlob(ptr)
 	w:u8(mem.u8(ptr + mem.V_COLOR)):u8(mem.u8(ptr + mem.V_COLOR + 1))
 	local f0 = mem.u8(ptr + mem.V_FLAGS)
 	local flags = 0
-	if bit.band(f0, 0x10) ~= 0 or (mem.u32(ptr + mem.V_DRIVER) ~= 0 and bit.rshift(mem.u8(ptr + 0x36), 3) ~= 5) then
+	-- A seated driver can have a stalled engine or an empty tank.
+	if bit.band(f0, 0x10) ~= 0 then
 		flags = flags + 1
 	end
 	if bit.band(f0, 0x40) ~= 0 then flags = flags + 2 end
@@ -506,19 +601,15 @@ local function vehBlob(ptr)
 		local dmask = 0
 		local vals = {}
 		for i = 0, 5 do
-			local dptr = ptr + 0x5B8 + i * 0x18
-			local openA = mem.f32(dptr)
-			if openA == openA and math.abs(openA) > 0.01 then
-				local ratio = mem.f32(dptr + 0x0C) / openA
-				if ratio == ratio and ratio > 0.02 then
-					if ratio > 1.0 then ratio = 1.0 end
-					dmask = dmask + bit.lshift(1, i)
-					vals[#vals + 1] = math.max(1, math.min(255, math.floor(ratio * 255 + 0.5)))
-				end
+			local ratio=rides.ratio(ptr,i)
+			if ratio>0.004 and mem.u8(ptr+mem.V_DOORS+i)~=4 then
+				dmask = dmask + bit.lshift(1, i)
+				vals[#vals + 1] = math.floor(ratio * 255 + 0.5)
 			end
 		end
 		w:u8(dmask)
 		for i = 1, #vals do w:u8(vals[i]) end
+		w:u8(rides.checks(ptr))
 	end
 	return w:string()
 end
@@ -531,8 +622,12 @@ local function objBlob(ptr)
 	w:i16(q16(m[0])):i16(q16(m[1])):i16(q16(m[2]))
 	w:i16(q16(m[4])):i16(q16(m[5])):i16(q16(m[6]))
 	local to = mem.u32(ptr + mem.PH_ATTACHED)
+	-- A C_SAVE attachment may be empty for a frame when the same
+	-- motorcycle switches local handles. Keep the rider's last binding.
+	if to==0 and byPtr[ptr] and byPtr[ptr].bike then return nil end
 	local tr = to ~= 0 and byPtr[to]
-	if tr and tr.id then
+	if tr and not tr.id then return nil end -- wait for the parent binding
+	if tr and tr.id and (tr.kind==P.VEH or tr.kind==P.PED) then
 		local o = mem.fp(ptr + 0x100)
 		local r = mem.fp(ptr + 0x10C)
 		w:u32(tr.id):f32(o[0]):f32(o[1]):f32(o[2]):f32(r[0]):f32(r[1]):f32(r[2])
@@ -540,6 +635,15 @@ local function objBlob(ptr)
 		w:u32(0)
 	end
 	w:u8(mem.u8(ptr + mem.E_AREA))
+	if to==0 then
+		local x,y,z = mem.vel(ptr)
+		if x*x+y*y+z*z > 0.00001 then w:i16(vel16(x)):i16(vel16(y)):i16(vel16(z)) end
+	end
+	if rides.enabled then
+		local scale=mem.f32(ptr+0x15c)
+		if not (scale>0 and scale<=32) then scale=1 end
+		w:u8(bit.band(mem.u8(ptr+mem.E_FLAGS),0x81)):u16(math.max(1,math.floor(scale*1000+0.5)))
+	end
 	return w:string()
 end
 
@@ -651,6 +755,7 @@ local function decodeVeh(s)
 			end
 		end
 		d.doorAng = da
+		if r:left()>=1 then d.checks=r:u8() end
 	end
 	if r.bad then return nil end
 	return d
@@ -667,6 +772,15 @@ local function decodeObj(s)
 		d.ax, d.ay, d.az = r:f32(), r:f32(), r:f32()
 	end
 	d.area = r:left() > 0 and r:u8() or 0
+	if d.to==0 and r:left()>=6 then
+		d.vx,d.vy,d.vz=r:i16()/10000,r:i16()/10000,r:i16()/10000
+	end
+	if r:left()==3 then
+		d.flags,d.scale=r:u8(),r:u16()/1000
+		if d.scale<=0 or d.scale>32 or bit.band(d.flags,0x7e)~=0 then return nil end
+	elseif r:left()~=0 then return nil end
+	if d.to~=0 and not (math.abs(d.ox)<1000 and math.abs(d.oy)<1000 and math.abs(d.oz)<1000
+		and math.abs(d.ax)<1000 and math.abs(d.ay)<1000 and math.abs(d.az)<1000) then return nil end
 	if r.bad then return nil end
 	return d
 end
@@ -689,16 +803,19 @@ end
 
 function W.leave(id)
 	players[id] = nil
+	motion.forget(id)
+	effects.forget(id)
 	pvp.hostile[id],pvp.dmg[id]=nil,nil
 	for _,r in pairs(mine) do
 		if r.threat==id then r.threatUntil=0 end
 	end
 end
 
-function W.setAfk(id, afk, since)
+function W.setAfk(id, afk, since, stopped)
+	if id==myId then zh.paused=stopped end
 	local p = players[id]
 	if p then
-		p.afk = afk
+		p.afk,p.paused = afk,stopped
 		p.afkSince = afk and since or nil
 	end
 end
@@ -728,8 +845,11 @@ end
 -- our own entities ----------------------------------------------------------
 
 local function isMission(obj)
-	if proj.jetObjects and proj.jetObjects[obj] then return false end
-	return mem.u8(obj + 0x140) == 2
+	-- m_nObjectType precedes m_nObjectFlags by four bytes. Model 321
+	-- is the invisible, constantly repositioned spawn/ground probe in ZA.
+	if proj.jetObjects and proj.jetObjects[obj] or gates.native(obj) then return false end
+	local kind=mem.u8(obj+0x13C)
+	return (kind==2 or kind==6) and mem.model(obj)~=321
 end
 
 -- CPickup: pos i16x3 /8 at +0x10, model +0x18, ref +0x1A, type +0x1C,
@@ -744,14 +864,15 @@ end
 
 -- Zombie Andreas places the same loot in every game, so most remote pickups
 -- already exist here. Use that one instead of a second pickup on top.
-local function findTwin(x, y, z, model)
+function proj.samePickup(x,y,z,px,py,pz)
+	return math.abs(px-x)<0.0625 and math.abs(py-y)<0.0625 and math.abs(pz-z)<0.0625
+end
+
+local function findTwin(x, y, z, model, includeCopies)
 	for i = 0, mem.PICKUP_N - 1 do
 		local base = mem.PICKUPS + i * mem.PICKUP_SIZE
-		if mem.i16(base + 0x18) == model and pickupLive(base) and not copyPtr[base] then
-			local px, py, pz = pickupPos(base)
-			if math.abs(px - x) < 1 and math.abs(py - y) < 1 and math.abs(pz - z) < 2 then
-				return base, i
-			end
+		if mem.i16(base + 0x18) == model and pickupLive(base) and (includeCopies or not copyPtr[base]) then
+			if proj.samePickup(x,y,z,pickupPos(base)) then return base, i end
 		end
 	end
 end
@@ -763,7 +884,13 @@ function W.pickedUp(x, y, z, model)
 end
 
 local function removeLocalPickup(base, i)
-	call('removePickup', mem.u16(base + 0x1A) * 65536 + i)
+	local h=mem.u16(base + 0x1A) * 65536 + i
+	local rec=byPtr[base]
+	if rec and rec.kind==P.PICKUP and rec.handle==h then
+		-- A remote collection must not look like a local one at scan time.
+		rec.removed=true
+	end
+	call('removePickup', h)
 end
 
 -- Shots. A copy only replays the shooter's animations and never fires, so
@@ -1006,6 +1133,7 @@ local function watchShots()
 				end
 				if fired > 0 then
 					r.shotAt = now
+					if r.key==0 then aggro.shot(r,w,fired,now) end
 					sendShot(r, w, fired)
 				end
 			end
@@ -1024,8 +1152,7 @@ local function watchShots()
 					local dx, dy, dz = -math.sin(yaw) * cp, math.cos(yaw) * cp, math.sin(pitch)
 					local sx, sy, sz = x + dx * 4.5, y + dy * 4.5, z + dz * 4.5
 					local ex, ey, ez = sight(sx, sy, sz, sx + dx * 120, sy + dy * 120, sz + dz * 120, ptr)
-					local wr = P.writer(24):u8(P.EV_EXPLOSION):f32(ex):f32(ey):f32(ez):u8(7)
-					net:sendReliable(P.EVENT, wr:string())
+					effects.publish(ex,ey,ez,10)
 				end
 			end
 			r.tankFire = ft
@@ -1034,6 +1161,7 @@ local function watchShots()
 end
 
 local function playShot(r, count, ex, ey, ez, victim, shotW)
+	if players[r.owner] and players[r.owner].paused then return end
 	local ptr = r.ptr
 	if mem.u8(ptr + mem.E_AREA) ~= mem.u8(zh.CURR_AREA) then return end
 	local x, y, z = mem.pos(ptr)
@@ -1181,7 +1309,7 @@ local function projectile(i)
 end
 
 local function watchThrows()
-	local pp = mem.playerPed()
+	local pp, now = mem.playerPed(), clock()
 	for i = 0, proj.N - 1 do
 		local info, obj = projectile(i)
 		if obj and proj.seen[i] ~= obj then
@@ -1192,10 +1320,8 @@ local function watchThrows()
 			local id = (creator == pp and pp ~= 0) and myId or (cr and cr.mine and cr.id)
 			if id and proj.THROWN[weapon] then
 				local x, y, z = mem.pos(obj)
-				local vx, vy, vz = mem.vel(obj)
 				if weapon == 39 then proj.satchels[i] = {obj = obj, x = x, y = y, z = z} end
-				local w = P.writer(40):u8(P.EV_THROW):f32(x):f32(y):f32(z):u32(id):u8(weapon)
-				net:sendReliable(P.EVENT, w:f32(vx):f32(vy):f32(vz):string())
+				effects.launch(i,id,weapon,info,obj)
 			end
 		elseif obj and proj.satchels[i] and proj.satchels[i].obj == obj then
 			local x, y, z = mem.pos(obj)
@@ -1204,11 +1330,11 @@ local function watchThrows()
 			local st = proj.satchels[i]
 			if st then
 				proj.satchels[i] = nil
-				local w = P.writer(24):u8(P.EV_EXPLOSION):f32(st.x):f32(st.y):f32(st.z):u8(0)
-				net:sendReliable(P.EVENT, w:string())
+				effects.publish(st.x,st.y,st.z,0)
 			end
 			proj.seen[i] = nil
 		end
+		effects.move(i,info,obj,now)
 	end
 end
 
@@ -1241,106 +1367,7 @@ local function playThrow(r, weapon, x, y, z, vx, vy, vz)
 			mem.setVel(obj, vx, vy, vz)
 			local last = mem.fp(info + 0x14)
 			last[0], last[1], last[2] = x, y, z
-			return
-		end
-	end
-end
-
--- Sync ALL local explosions (barrels, burning cars, airstrikes, RPGs, grenades,
--- script explosions) via CExplosion pool (0xC88950, 16 x 0x7C) with dedup.
-function proj.isNearList(list, x, y, z, r2, now, ttl)
-	for i = #list, 1, -1 do
-		local e = list[i]
-		if now - e[4] > ttl then
-			table.remove(list, i)
-		elseif (e[1] - x)^2 + (e[2] - y)^2 + (e[3] - z)^2 < r2 then
-			return true
-		end
-	end
-	return false
-end
-
-function proj.playExplosion(x, y, z, et)
-	local now = clock()
-	if proj.isNearList(proj.expRemote, x, y, z, 8 * 8, now, 1800) then return end
-	proj.expRemote[#proj.expRemote + 1] = {x, y, z, now}
-	call('addExplosion', x, y, z, et)
-end
-
-function proj.watchExplosions()
-	local now = clock()
-	local pp = mem.playerPed()
-	if pp == 0 then return end
-	local px, py = mem.pos(pp)
-	if not px then return end
-	for i = 0, 15 do
-		local e = 0xC88950 + i * 0x7C
-		local active = mem.u8(e + 0x48)
-		if active > 0 then
-			local at = mem.f32(e + 0x40)
-			if proj.expSeen[i] ~= at then
-				proj.expSeen[i] = at
-				local et = mem.i32(e)
-				local x, y, z = mem.f32(e + 4), mem.f32(e + 8), mem.f32(e + 12)
-				local creator = mem.u32(e + 0x20)
-				-- Only broadcast explosions caused by our player or an entity we own
-				-- (never echo creator==0 remote addExplosion calls or remote copy explosions).
-				local cr = creator ~= 0 and byPtr[creator]
-				local ours = (creator == pp) or (cr and cr.mine)
-				if ours and (x - px)^2 + (y - py)^2 < 180 * 180
-					and not proj.isNearList(proj.expRemote, x, y, z, 10 * 10, now, 2000) then
-					proj.expRemote[#proj.expRemote + 1] = {x, y, z, now}
-					local w = P.writer(24):u8(P.EV_EXPLOSION):f32(x):f32(y):f32(z):u8(math.max(0, math.min(12, et)))
-					net:sendReliable(P.EVENT, w:string())
-				end
-			end
-		else
-			proj.expSeen[i] = nil
-		end
-	end
-end
-
--- Sync ground fire spots (Molotovs, flamethrowers) via CFireManager (0xB71F80, 60 x 0x28).
--- Only emit non-script (fl&2==0), first-generation (fl&0x10~=0) fires created by our own
--- player/entities so startScriptFire & spreading flames never echo into runaway fire lines.
-function proj.playFire(x, y, z, sz)
-	local now = clock()
-	if proj.isNearList(proj.fireRemote, x, y, z, 3.5 * 3.5, now, 8000) then return end
-	proj.fireRemote[#proj.fireRemote + 1] = {x, y, z, now}
-	call('startScriptFire', x, y, z, 0, math.max(1, math.min(2, sz or 1)))
-end
-
-function proj.watchFires()
-	local now = clock()
-	if now - proj.fireAt < 200 then return end
-	proj.fireAt = now
-	local pp = mem.playerPed()
-	if pp == 0 then return end
-	local px, py = mem.pos(pp)
-	if not px then return end
-	local sent = 0
-	for i = 0, 59 do
-		local f = 0xB71F80 + i * 0x28
-		local fl = mem.u8(f)
-		if bit.band(fl, 1) ~= 0 then
-			local target = mem.u32(f + 4)
-			local creator = mem.u32(f + 8)
-			local nonScriptFirst = bit.band(fl, 2) == 0 and bit.band(fl, 0x10) ~= 0
-			local cr = creator ~= 0 and byPtr[creator]
-			local ours = (creator == pp) or (cr and cr.mine)
-			if target == 0 and nonScriptFirst and ours and not proj.fireSeen[i] then
-				proj.fireSeen[i] = true
-				local x, y, z = mem.f32(f + 0x0C), mem.f32(f + 0x10), mem.f32(f + 0x14)
-				if x == x and (x - px)^2 + (y - py)^2 < 120 * 120
-					and not proj.isNearList(proj.fireRemote, x, y, z, 3.5 * 3.5, now, 8000) and sent < 4 then
-					proj.fireRemote[#proj.fireRemote + 1] = {x, y, z, now}
-					local w = P.writer(24):u8(P.EV_FIRE):f32(x):f32(y):f32(z):u8(1)
-					net:sendReliable(P.EVENT, w:string())
-					sent = sent + 1
-				end
-			end
-		else
-			proj.fireSeen[i] = nil
+			return i,info,obj
 		end
 	end
 end
@@ -1367,15 +1394,23 @@ function proj.watchCarActions()
 					end
 				end
 			end
+			local car=mem.pedInCar(r.ptr)
+			if car~=0 and byPtr[car] then
+				local n=mem.seatOf(car,r.ptr)
+				if n<9 then r.lastSeat=n end
+			end
 			local key = act * 4294967296 + carPtr
 			if act > 0 and carPtr ~= 0 and r.lastCarAct ~= key then
 				local cr = byPtr[carPtr]
 				if cr and cr.id then
 					r.lastCarAct = key
-					local x, y, z = mem.pos(r.ptr)
-					if x then
-						local w = P.writer(32):u8(P.EV_CARACT):f32(x):f32(y):f32(z):u32(r.id):u32(cr.id):u8(act):u8(0)
-						net:sendReliable(P.EVENT, w:string())
+					local seat=act==1 and 0 or act==3 and (r.lastSeat or 0) or (r.key==0 and rides.seat(cr) or 1)
+					if r.key==0 then
+						rides.start(cr,act,seat)
+					else
+						local x,y,z=mem.pos(r.ptr)
+						if x then net:sendReliable(P.EVENT,P.writer(32):u8(P.EV_CARACT):f32(x):f32(y):f32(z)
+							:u32(r.id):u32(cr.id):u8(act):u8(seat):string()) end
 					end
 				end
 			elseif act == 0 then
@@ -1393,93 +1428,30 @@ function proj.playCarAction(pedId, carId, act, seat)
 	if not cr or not cr.handle or not cr.ptr or cr.kind ~= P.VEH
 		or mem.fromHandle(mem.VEH_POOL, mem.VEH_SIZE, cr.handle) ~= cr.ptr then return end
 	if mem.u8(r.ptr + mem.E_AREA) ~= mem.u8(zh.CURR_AREA) then return end
+	if r.carAct==act and r.carActCar==carId and clock()<(r.carActUntil or 0) then return end
 	if act == 1 or act == 2 then
-		if mem.pedInCar(r.ptr) == cr.ptr then return end
-		r.carAct, r.carActCar, r.carActUntil = act, carId, clock() + 2600
+		if mem.pedInCar(r.ptr) == cr.ptr or r.unseat==carId then return end
+		r.seatWait=nil
+		-- A remote task may never seize a local player's controls.
+		local index = act==1 and 0 or math.max(1,seat)
+		if index>8 or mem.u32(cr.ptr+mem.V_DRIVER+index*4)~=0 then return end
+		r.carAct, r.carActCar, r.carActUntil = act, carId, clock() + 5200
+		rides.task(cr,r,seat)
 		mem.physFlag(r.ptr, mem.PF_DONT_APPLY_SPEED, false)
 		call('clearCharTasks', r.handle)
 		if act == 1 then
 			call('taskEnterCarAsDriver', r.handle, cr.handle, 4000)
 		else
-			call('taskEnterCarAsPassenger', r.handle, cr.handle, 4000, -1)
+			call('taskEnterCarAsPassenger', r.handle, cr.handle, 4000, seat>=1 and seat-1 or -1)
 		end
 	elseif act == 3 then
-		if mem.pedInCar(r.ptr) == 0 then return end
+		if mem.pedInCar(r.ptr) ~= cr.ptr or r.exitTryAt then return end
+		r.seatWait=nil
 		r.carAct, r.carActCar, r.carActUntil = 3, carId, clock() + 2200
+		rides.task(cr,r,seat)
 		pcall(seats.endDriveBy, r.ptr)
 		mem.physFlag(r.ptr, mem.PF_DONT_APPLY_SPEED, false)
 		call('taskLeaveCar', r.handle, cr.handle)
-	end
-end
-
--- Sync ALL shelter/camp/base gates (GATES, GT_MOV2, GT_MOVQ, Custom Camp Gate on all 5 maps):
--- every client spawns the exact same mission CObject at the same home (hx,hy,hz); when one
--- player opens/closes a gate, move every other client's matching local gate object directly!
-function proj.watchGates()
-	local now = clock()
-	if now - proj.gateScanAt < 120 then return end
-	proj.gateScanAt = now
-	local pp = mem.playerPed()
-	if pp == 0 then return end
-	local px, py = mem.pos(pp)
-	if not px then return end
-	local seen = {}
-	mem.each(mem.OBJ_POOL, mem.OBJ_SIZE, function(i, f, ptr)
-		if copyPtr[ptr] or not isMission(ptr) then return end
-		seen[ptr] = true
-		local x, y, z = mem.pos(ptr)
-		if not x or x ~= x then return end
-		local hm = proj.gateHome[ptr]
-		if not hm then
-			proj.gateHome[ptr] = {x, y, z, mem.model(ptr)}
-			proj.gateLast[ptr] = {x, y, z}
-			return
-		end
-		-- Ignore objects we just moved due to a remote EV_GATE
-		if proj.gateRemoteAt[ptr] and now - proj.gateRemoteAt[ptr] < 1200 then
-			proj.gateLast[ptr][1], proj.gateLast[ptr][2], proj.gateLast[ptr][3] = x, y, z
-			return
-		end
-		local ls = proj.gateLast[ptr]
-		local d2 = (x - ls[1])^2 + (y - ls[2])^2 + (z - ls[3])^2
-		if d2 > 0.12 * 0.12 and (x - px)^2 + (y - py)^2 < 120 * 120 then
-			ls[1], ls[2], ls[3] = x, y, z
-			local w = P.writer(44):u8(P.EV_GATE):f32(x):f32(y):f32(z):u16(hm[4] % 65536)
-			w:f32(hm[1]):f32(hm[2]):f32(hm[3]):f32(x):f32(y):f32(z)
-			net:sendReliable(P.EVENT, w:string())
-		end
-	end)
-	for ptr in pairs(proj.gateHome) do
-		if not seen[ptr] then
-			proj.gateHome[ptr] = nil
-			proj.gateLast[ptr] = nil
-			proj.gateRemoteAt[ptr] = nil
-		end
-	end
-end
-
-function proj.playGate(model, hx, hy, hz, nx, ny, nz)
-	local now = clock()
-	local bestPtr, bestH, bestD2 = nil, nil, 16 * 16
-	mem.each(mem.OBJ_POOL, mem.OBJ_SIZE, function(i, f, ptr)
-		if copyPtr[ptr] or not isMission(ptr) or mem.model(ptr) ~= model then return end
-		local hm = proj.gateHome[ptr]
-		local ox, oy, oz
-		if hm then ox, oy, oz = hm[1], hm[2], hm[3] else ox, oy, oz = mem.pos(ptr) end
-		if not ox then return end
-		local d2 = (ox - hx)^2 + (oy - hy)^2 + (oz - hz)^2
-		if d2 < bestD2 then
-			bestD2, bestPtr, bestH = d2, ptr, i * 256 + f
-		end
-	end)
-	if bestPtr then
-		proj.gateRemoteAt[bestPtr] = now
-		if proj.gateLast[bestPtr] then
-			proj.gateLast[bestPtr][1], proj.gateLast[bestPtr][2], proj.gateLast[bestPtr][3] = nx, ny, nz
-		end
-		call('setObjectCoordinates', bestH, nx, ny, nz)
-		mem.setPos(bestPtr, nx, ny, nz)
-		mem.syncRW(bestPtr)
 	end
 end
 
@@ -1663,15 +1635,23 @@ function proj.resetAudio()
 	if proj.a3d and proj.a3d.reset then pcall(proj.a3d.reset) end
 end
 
+function W.arenaLife()
+	return rides.enabled and (proj.mode=='crazy' or proj.versus) or false
+end
+
 function W.setLive(v)
-	if W.live and not v then proj.resetAudio() end
+	if W.live and not v then proj.resetAudio(); motion.reset() end
 	W.live = v and true or false
-	if not W.live then proj.pinned, proj.escaped, proj.lagAt = nil, nil, nil end
+	if not W.live then proj.pinned, proj.escaped = nil, nil end
 end
 
 -- Called when Starting new game (main) wipes all pools: drop all stale native
 -- pointers/handles without calling native delete functions on freed memory.
 function W.onWorldRestart()
+	effects.reset()
+	gates.reset(true)
+	W.arriving=true
+	rides.reset()
 	W.restoredCars={}
 	proj.resetAudio()
 	proj.jetObjects = nil
@@ -1707,6 +1687,9 @@ function W.onWorldRestart()
 	for id, r in pairs(ents) do
 		if r.copy then
 			r.handle, r.ptr, r.made, r.blip, r.blipCol, r.adopted = nil
+			r.loan,r.loanHandle,r.garageSlot,r.awaitCar,r.pauseShield,r.heldPose=nil,nil,nil,nil,nil,nil
+			r.nativeAI,r.twinKey,r.pilot,r.guard,r.seatBusy,r.seatWait,r.carAct,r.claiming,r.clipped=nil,nil,nil,nil,nil,nil,nil,nil,nil
+			motion.clear(r)
 			r.deadDone, r.held, r.given, r.carry, r.animA, r.animB = nil
 			r.engine, r.lights, r.siren, r.c1, r.c2, r.pj, r.hpSet, r.stuckTo = nil
 		elseif r.mine then
@@ -1719,20 +1702,50 @@ function W.onWorldRestart()
 	end
 end
 
+-- Each NEW arrives too late to hide the client's own native pickup
+-- during a rejoin. Match the CPickup coordinates once under the fade.
+function proj.rememberPickup(model,x,y,z)
+	local missing=W.loadingLoot or {}
+	W.loadingLoot=missing
+	local set=missing[model] or {}
+	missing[model]=set
+	set[(x*65536+y)*65536+z]=true
+end
+
+function W.takenPickups(rd)
+	while rd:left()>=8 do
+		proj.rememberPickup(rd:u16(),rd:i16(),rd:i16(),rd:i16())
+	end
+end
+
+function W.applyTakenPickups()
+	for i=0,mem.PICKUP_N-1 do
+		local p=mem.PICKUPS+i*mem.PICKUP_SIZE
+		local set=W.loadingLoot[mem.i16(p+0x18)]
+		if set and pickupLive(p) and mem.u8(p+0x1C)==3 then
+			local key=(mem.i16(p+0x10)*65536+mem.i16(p+0x12))*65536+mem.i16(p+0x14)
+			if set[key] then removeLocalPickup(p,i) end
+		end
+	end
+	if W.live then W.loadingLoot=nil end
+end
+
 function W.onEvent(rd)
 	local from, typ = rd:u16(), rd:u8()
-	if not W.live and typ ~= P.EV_EVAC then return end
+	if not W.live and typ ~= P.EV_EVAC and typ ~= P.EV_PICKUP and typ ~= P.EV_GATE then return end
 	if typ == P.EV_PICKUP then
 		local x, y, z, model = rd:f32(), rd:f32(), rd:f32(), rd:u16()
 		if rd.bad then return end
+		if not W.live then proj.rememberPickup(model,x*8,y*8,z*8); return end
 		local base, i = findTwin(x, y, z, model)
 		if base then removeLocalPickup(base, i) end
 		for _, r in pairs(ents) do
-			if r.copy and r.kind == P.PICKUP and r.handle and not r.taken and r.model == model then
+			if r.copy and r.kind == P.PICKUP and not r.taken and r.model == model then
 				local s = r.samples[#r.samples]
-				if s and math.abs(s.x - x) < 1 and math.abs(s.y - y) < 1 and math.abs(s.z - z) < 2 then
+				if s and proj.samePickup(x,y,z,s.x,s.y,s.z) then
 					r.taken = true
-					call('removePickup', r.handle)
+					if r.handle then call('removePickup', r.handle) end
+					if r.ptr and copyPtr[r.ptr]==r then copyPtr[r.ptr]=nil end
 				end
 			end
 		end
@@ -1745,23 +1758,18 @@ function W.onEvent(rd)
 	elseif typ == P.EV_EXPLOSION then
 		local x, y, z, et = rd:f32(), rd:f32(), rd:f32(), rd:u8()
 		if rd.bad then return end
-		proj.playExplosion(x, y, z, et)
+		effects.explode(x,y,z,et)
 	elseif typ == P.EV_FIRE then
 		local x, y, z, sz = rd:f32(), rd:f32(), rd:f32(), rd:u8()
 		if rd.bad then return end
-		proj.playFire(x, y, z, sz)
+		effects.oldFire(x,y,z)
 	elseif typ == P.EV_CARACT then
 		rd:f32(); rd:f32(); rd:f32()
 		local pedId, carId, act, seat = rd:u32(), rd:u32(), rd:u8(), rd:u8()
 		if rd.bad then return end
 		pcall(proj.playCarAction, pedId, carId, act, seat)
-	elseif typ == P.EV_GATE then
-		rd:f32(); rd:f32(); rd:f32()
-		local model = rd:u16()
-		local hx, hy, hz = rd:f32(), rd:f32(), rd:f32()
-		local nx, ny, nz = rd:f32(), rd:f32(), rd:f32()
-		if rd.bad then return end
-		pcall(proj.playGate, model, hx, hy, hz, nx, ny, nz)
+	elseif typ==P.EV_GATE then
+		gates.receive(from,rd)
 	elseif typ == P.EV_SHOT then
 		rd:f32(); rd:f32(); rd:f32()
 		local id, count = rd:u32(), rd:u8()
@@ -1769,15 +1777,17 @@ function W.onEvent(rd)
 		local shotW = rd:left() > 0 and rd:u8() or 0
 		local r = ents[id]
 		if rd.bad or not r or not r.copy or not r.made or r.kind ~= P.PED or not r.ptr or r.ptr == 0 then return end
+		if r.owner~=from or (players[from] and players[from].paused) then return end
+		if id==from then aggro.shot(r,shotW,count,clock()) end
 		local ok, err = pcall(playShot, r, count, ex, ey, ez, victim, shotW)
 		if not ok then log('выстрел ' .. tostring(err)) end
-	elseif typ == P.EV_THROW then
-		local x, y, z, id, weapon = rd:f32(), rd:f32(), rd:f32(), rd:u32(), rd:u8()
-		local vx, vy, vz = rd:f32(), rd:f32(), rd:f32()
-		local r = ents[id]
-		if rd.bad or not r or not r.copy or not r.made or not r.ptr or r.ptr == 0 then return end
-		local ok, err = pcall(playThrow, r, weapon, x, y, z, vx, vy, vz)
-		if not ok then log('бросок ' .. tostring(err)) end
+	elseif typ==P.EV_THROW or typ==P.EV_FLIGHT then
+		local ok,err=pcall(effects.receive,from,typ,rd,playThrow)
+		if not ok then log('бросок '..tostring(err)) end
+	elseif typ==P.EV_IMPACT then
+		effects.impact(from,rd)
+	elseif typ==P.EV_GROUND_FIRE then
+		effects.ground(from,rd)
 	elseif typ == P.EV_CARFLAGS or typ == P.EV_CARLOCK or typ == P.EV_CARWHEELS then
 		rd:f32(); rd:f32(); rd:f32()
 		local id, v = rd:u32(), rd:u8()
@@ -1846,7 +1856,10 @@ local function syncCarBytes(r, ptr, s)
 		local want = s[c.field]
 		if want then
 			local here, hold = c.read(ptr), c.field .. 'Hold'
-			if r[c.field] ~= nil and here ~= r[c.field] then
+			if c.field=='lock' and mem.u32(ptr+mem.V_DRIVER)~=0 and mem.u32(ptr+mem.V_DRIVER)~=mem.playerPed() then
+				if want~=here then c.write(ptr,want) end
+				r.lock=want
+			elseif r[c.field] ~= nil and here ~= r[c.field] then
 				net:sendReliable(P.EVENT, P.writer(24):u8(P[c.ev]):f32(s.x):f32(s.y):f32(s.z):u32(r.id):u8(here):string())
 				r[c.field], r[hold] = here, clock() + 2000
 			elseif want ~= here and clock() > (r[hold] or 0) then
@@ -1868,12 +1881,17 @@ local scanTick = 0
 -- like the engine's own car generators, and traffic always comes with a
 -- driver: a car empty when first seen was placed. It may already move, when
 -- it appeared inside a copy and got pushed out.
-local function anchorOf(kind, ptr)
-	if kind == P.PED then return mem.u8(ptr + 0x484) == 2 and 1 or 0 end
+local function anchorOf(kind, ptr, handle)
+	if kind == P.PED then
+		local t=mem.i32(ptr+mem.P_TYPE)
+		-- A mission flag alone does not make two roaming actors twins.
+		if t==23 or (t==26 and proj.companionSlot(handle)>0) then return 0 end
+		return camp.anchor(handle) or (mem.u8(ptr + 0x484) == 2 and 1 or 0)
+	end
 	if kind == P.VEH then
 		return (mem.u8(ptr + 0x4A4) == 2 or mem.u32(ptr + mem.V_DRIVER) == 0) and 1 or 0
 	end
-	return kind == P.OBJECT and 1 or 0
+	return kind==P.OBJECT and mem.u32(ptr+mem.PH_ATTACHED)==0 and 1 or 0
 end
 
 local function touch(key, kind, ptr, handle, now)
@@ -1885,9 +1903,12 @@ local function touch(key, kind, ptr, handle, now)
 	end
 	if not r then
 		r = {key = key, kind = kind, ptr = ptr, handle = handle, mine = true, sentAt = 0}
-		if key ~= 0 and kind ~= P.PICKUP then r.anchor = anchorOf(kind, ptr) end
+		if key ~= 0 and kind ~= P.PICKUP then r.anchor = anchorOf(kind, ptr, handle) end
+		-- The SCM handle array already knows a new special's type. Refresh
+		-- it once for the batch, before the first NEW can call it a common.
+		if kind==P.PED and key~=0 and mem.i32(ptr+mem.P_TYPE)==23 then spec.at=-1e9 end
 		if kind==P.VEH then
-			r.garageSlot=W.restoredCars[handle]
+			r.garageSlot=W.restoredCars[handle] or (rides.enabled and rides.garageSlot(handle,mem.model(ptr)))
 			W.restoredCars[handle]=nil
 		end
 		mine[key] = r
@@ -1910,6 +1931,7 @@ function W.queueDel(r)
 end
 
 local function scan(now)
+	gates.refresh(now)
 	scanTick = scanTick + 1
 	local pp = mem.playerPed()
 	if pp ~= 0 then touch(0, P.PED, pp, PLAYER_PED, now) end
@@ -1920,7 +1942,10 @@ local function scan(now)
 		if not copyPtr[ptr] then touch(2 * KIND + i * 256 + f, P.VEH, ptr, i * 256 + f, now) end
 	end)
 	mem.each(mem.OBJ_POOL, mem.OBJ_SIZE, function(i, f, ptr)
-		if not copyPtr[ptr] and isMission(ptr) then touch(4 * KIND + i * 256 + f, P.OBJECT, ptr, i * 256 + f, now) end
+		if not copyPtr[ptr] and isMission(ptr) then
+			local r=touch(4 * KIND + i * 256 + f, P.OBJECT, ptr, i * 256 + f, now)
+			rides.bags(r,now)
+		end
 	end)
 	for i = 0, mem.PICKUP_N - 1 do
 		local base = mem.PICKUPS + i * mem.PICKUP_SIZE
@@ -1935,7 +1960,7 @@ local function scan(now)
 	if pp ~= 0 then px, py, pz = mem.pos(pp) end
 	for key, r in pairs(mine) do
 		if r.seen ~= scanTick then
-			if r.kind == P.PICKUP and px and r.px and (r.px - px) ^ 2 + (r.py - py) ^ 2 + (r.pz - pz) ^ 2 < 9 then
+			if r.kind == P.PICKUP and not r.removed and px and r.px and (r.px - px) ^ 2 + (r.py - py) ^ 2 + (r.pz - pz) ^ 2 < 9 then
 				W.pickedUp(r.px, r.py, r.pz, r.pm or 0)
 			end
 			W.queueDel(r)
@@ -2037,9 +2062,7 @@ local function flushPendingDel(now, force)
 end
 
 local function giveBackpack(h, model)
-	if model < 2 or model > 40000 then return end
-	local avail = call('isModelAvailable', model)
-	if avail == false or avail == 0 then return end
+	if model < 2 or not mem.available(model) then return end
 	dropBackpack(h)
 	local sc = mem.startScript(mem.scmBase() + BKP_IP)
 	sc = tonumber(sc)
@@ -2051,6 +2074,17 @@ end
 
 function proj.humanRole(r,t)
 	if t==26 then
+		if proj.mode=='crazy' or proj.versus then
+			-- VERSUS_PEOPLE actors defend the survivor side. They
+			-- can guard a position during a pause, without taking a slot
+			-- from SURVVER or entering a player's permanent party.
+			local b=mem.scmBase()
+			if b~=0 then
+				for i=0,19 do
+					if mem.i32(b+0x8f70+4*i)==r.handle then return true end
+				end
+			end
+		end
 		local g=call('getPlayerGroup',PLAYER_HANDLE)
 		return g and call('isGroupMember',r.handle,g)
 	elseif t==25 or t==27 or t==28 or t==29 then
@@ -2065,15 +2099,54 @@ function proj.humanRole(r,t)
 	end
 end
 
+-- SURVVER uses five ordered handles. This is separate from network IDs
+-- and avoids guessing identity from the skin when two allies look alike.
+function proj.companionSlot(h)
+	local b=mem.scmBase()
+	if b~=0 then
+		for i=0,4 do
+			if mem.i32(b+0x165c+4*i)==1 and mem.i32(b+0x39a0+4*i)==h then return i+1 end
+		end
+	end
+	return 0
+end
+
+function W.crewAway()
+	for _,r in pairs(ents) do
+		if r.nativeAI and r.spawn and r.spawn:byte(1)==26 then return true end
+	end
+	return false
+end
+
+W.savedSkins={}
+function W.savedSkin(slot,h,model)
+	local saved=W.savedSkins[slot]
+	if saved and h==saved.handle and model==7 then return saved end
+	W.savedSkins[slot]=nil
+end
+
 local function spawnOf(r)
+	if r.pilot and r.spawn then return r.spawn end
 	if r.kind == P.PED then
 		local t = mem.i32(r.ptr + mem.P_TYPE)
 		local h = r.key == 0 and PLAYER_PED or r.handle
-		local bm = backpacks[h] or 0
+		local bm = (r.key == 0 and mem.infected(mem.scmBase())) and 0 or backpacks[h] or 0
 		local sp = r.key ~= 0 and (spec.map[h] or 0) or 0
 		local spawn=string.char(math.max(0, math.min(255, t)), r.key == 0 and 1 or 0, bm % 256, math.floor(bm / 256), sp)
 		if proj.independent(r) then return spawn..string.char(2) end
-		if r.key~=0 and sp==0 and proj.humanRole(r,t) then return spawn..string.char(1) end
+		local slot=t==26 and proj.companionSlot(h) or 0
+		if r.key~=0 and sp==0 and (slot>0 or proj.humanRole(r,t)) then
+			if t==26 then
+				local base=spawn..string.char(1,slot)
+				local original=W.savedSkin(slot,h,mem.model(r.ptr))
+				if not original then return base end
+				return base..string.char(original.model%256,math.floor(original.model/256))
+			end
+			return spawn..string.char(1)
+		end
+		-- Most camp guards and traders are type 26 too. Explicitly
+		-- distinguish them from a player's hand-picked companions.
+		if t==26 and r.key~=0 then return spawn..string.char(0) end
 		return spawn
 	elseif r.kind == P.PICKUP then
 		local typ = mem.u8(r.ptr + 0x1C)
@@ -2113,10 +2186,12 @@ local function modelOf(r)
 end
 
 local function announce(r)
+	if r.announceAt and clock()<r.announceAt then return end
 	local state = blobOf(r)
 	if not state then return end
 	r.model = modelOf(r)
 	r.spawn = spawnOf(r)
+	if r.kind==P.PED and r.key~=0 and r.spawn:byte(1)==26 and (r.spawn:byte(6) or 0)~=0 then r.anchor=0 end
 	local w = P.writer(320)
 	w:u32(r.key):u8(r.kind):u16(r.model):blob(r.spawn):blob(state):u32(r.anchor or 0)
 	if r.garageSlot then w:u8(r.garageSlot) end
@@ -2128,14 +2203,24 @@ end
 
 function W.onBind(r)
 	local key, id = r:u32(), r:u32()
+	if r.bad then return end
 	local rec = mine[key]
+	if id==0 then
+		if rec and rec.pending then
+			rec.pending=nil
+			rec.announceAt=clock()+math.min(3500,400*2^(rec.retries or 0))+key%153
+			rec.retries=math.min(4,(rec.retries or 0)+1)
+			rec.announceRetry=true
+		end
+		return
+	end
 	if not rec or not rec.pending then
 		if not rec or rec.id ~= id then
 			net:sendReliable(P.DEL, P.writer(8):u8(1):u32(id):string())
 		end
 		return
 	end
-	rec.pending = nil
+	rec.pending,rec.retries,rec.announceAt,rec.announceRetry=nil,nil,nil,nil
 	rec.id = id
 	ents[id] = rec
 end
@@ -2200,21 +2285,39 @@ local function sendOwned(now)
 	local count = 0
 	local pp = mem.playerPed()
 	local occupied = pp~=0 and mem.pedInCar(pp) or 0
+	local px,py
+	if pp~=0 then px,py=mem.pos(pp) end
 	for _, r in pairs(mine) do
 		count = count + 1
-		local x, y
+		local x, y, z
 		if r.kind == P.PICKUP then
 			x, y = mem.i16(r.ptr + 0x10) / 8, mem.i16(r.ptr + 0x12) / 8
 		else
-			x, y = mem.pos(r.ptr)
+			x, y, z = mem.pos(r.ptr)
 		end
 		r.lx, r.ly = x, y
 		-- Never discard an occupied or restored car just because the other
 		-- client is still loading. Its network id is needed for the saved
 		-- seats and for a late joiner approaching an already paused driver.
 		local keep = r.kind==P.VEH and (r.ptr==occupied or r.garageSlot)
+		if r.kind==P.OBJECT and rides.enabled then
+			local parent=byPtr[mem.u32(r.ptr+mem.PH_ATTACHED)]
+			keep=parent and (parent.ptr==occupied or parent.garageSlot or parent.key==0)
+		end
+		if r.kind==P.PED and r.key~=0 and mem.i32(r.ptr+mem.P_TYPE)==26 then
+			-- A player can join while the only current player is in the
+			-- pause menu. Keep the same low-rate record as a personal car.
+			keep=proj.companionSlot(r.handle)>0 or r.guard~=nil
+		end
 		local nearby = r.key == 0 or nearRemote(x, y, W.stream + 60)
-		local relevant = nearby or keep
+		-- No one is rendering these yet. One coarse position per second
+		-- lets a late joiner see the actual street if we are on pause.
+		local idleCrowd = not nearby and zh.managed and r.kind==P.PED and px and x
+			and mem.i32(r.ptr+mem.P_TYPE)==23 and (px-x)^2+(py-y)^2<=185*185
+		-- Single announcements also preserve nearby loot when the first
+		-- player pauses before the next player finishes loading.
+		local nearbyLoot = r.kind==P.PICKUP and rides.enabled and px and (px-x)^2+(py-y)^2<=185*185
+		local relevant = nearby or keep or idleCrowd or nearbyLoot
 		if (r.inherited or r.resumeKind) and not relevant and r.id then
 			local pp = mem.playerPed()
 			if pp ~= 0 then
@@ -2233,12 +2336,14 @@ local function sendOwned(now)
 				-- a body left from a twin: the other game shows its own
 				local corpse = r.kind == P.PED and r.key ~= 0 and mem.f32(r.ptr + mem.P_HEALTH) <= 0
 				if not r.pending and not corpse then announce(r) end
-			elseif r.model ~= modelOf(r) or (r.kind == P.PED and r.spawn ~= spawnOf(r))
+			elseif (r.announceRetry and not r.pending) or r.model ~= modelOf(r) or (r.kind == P.PED and r.spawn ~= spawnOf(r))
 				or (r.kind == P.VEH and now - (r.modAt or 0) > 500 and (function() r.modAt = now; return r.spawn ~= spawnOf(r) end)()) then
 				announce(r)
 			else
-				local urgent = false
+				local urgent = r.key==0 and W.resendPlayer or false
+				if r.key==0 then W.resendPlayer=nil end
 				local myVeh = r.kind == P.VEH and pp ~= 0 and mem.u32(r.ptr + mem.V_DRIVER) == pp
+				if r.kind==P.VEH and r.remoteDoors and mem.u32(r.ptr+mem.V_CLASS)<=2 then proj.applyDoorMotion(r) end
 				if r.kind == P.PED then
 					local car = mem.pedInCar(r.ptr)
 					local dead = mem.f32(r.ptr + mem.P_HEALTH) <= 0
@@ -2253,9 +2358,13 @@ local function sendOwned(now)
 						urgent = true
 					end
 				end
-				if urgent or now - r.sentAt >= (nearby and interval(r,now) or 200) then
+				if urgent or now - r.sentAt >= ((nearby or nearbyLoot) and interval(r,now) or idleCrowd and 950 or 200) then
 					local blob = blobOf(r)
-					if blob and (urgent or blob ~= r.last or now - r.sentAt > 1000) then
+					-- Repeat the final changed sample once. A lost stop, closed
+					-- door or seat transition must not wait for the idle heartbeat.
+					local retry = r.repeatAt and now>=r.repeatAt
+					if blob and (urgent or blob ~= r.last or retry or now - r.sentAt > 1000) then
+						r.repeatAt = (urgent or blob ~= r.last) and now+140 or nil
 						r.last = blob
 						r.sentAt = now
 						if r.kind == P.PED then
@@ -2267,7 +2376,16 @@ local function sendOwned(now)
 							r.lastDead = mem.f32(r.ptr + mem.V_HEALTH) <= 0
 							if myVeh then r.lastX, r.lastY = x, y end
 						end
+						local road
+						if myVeh and rides.enabled and x and z then
+							road=motion.recordDrive(r,net,now,blob,x,y,z)
+						elseif r.drive then r.drive=nil end
+						if road then syncFlush() end
 						pushSync(r.id, blob)
+						if road then
+							syncW:u8(#road):bytes(table.concat(road))
+							syncFlush()
+						end
 					end
 				end
 			end
@@ -2359,10 +2477,64 @@ function proj.unseat(car)
 end
 
 -- gone: the server already forgot the entity. immediate: skip deferred delete (death/reset).
+-- A network formation can crowd the near plane while bodies are still
+-- interpolating. GTA's temporary visibility list is shared with carried
+-- items. Skip already clipped copies at the lens, without changing their
+-- collision, health or position. Never take over car or mission visibility.
+proj.eye={}
+function proj.camera()
+	local e=proj.eye
+	local x,y,z=call('getActiveCameraCoordinates')
+	local u,v,w=call('getActiveCameraPointAt')
+	e.x=nil
+	if not x or not u then return end
+	u,v,w=u-x,v-y,w-z
+	local n=math.sqrt(u*u+v*v+w*w)
+	if n<0.001 then return end
+	e.x,e.y,e.z,e.u,e.v,e.w=x,y,z,u/n,v/n,w/n
+end
+
+function proj.unclip(r)
+	if not r.clipped then return end
+	if not r.awaitCar and valid(r) then call('setCharVisible',r.handle,true) end
+	r.clipped=nil
+end
+
+function proj.clip(r)
+	local e=proj.eye
+	if e.x and not r.awaitCar and not r.inCar and not r.seatBusy and not r.carAct and not r.deadDone then
+		local x,y,z=mem.pos(r.ptr)
+		local dx,dy,dz=x-e.x,y-e.y,z-e.z
+		if dx*dx+dy*dy<1.6*1.6 and math.abs(dz)<1.9 and dx*e.u+dy*e.v+(dz+0.35)*e.w<0.42 then
+			if not r.clipped then call('setCharVisible',r.handle,false); r.clipped=true end
+			return
+		end
+	end
+	proj.unclip(r)
+end
+
 local function dropLocal(r, gone, immediate)
+	proj.unclip(r)
 	proj.dropJet(r)
+	if r.loan and gone and W.live and valid(r) then
+		rides.returnCar(r)
+		-- The garage still references this body after its network ID goes away.
+		r.adopted=true
+		W.restoredCars[r.handle]=r.garageSlot
+	end
 	if r.adopted then
-		if r.ptr and valid(r) then pcall(giveBack, r) end
+		if r.ptr and valid(r) then
+			if r.heldPose then proj.releasePose(r,r.ptr) end
+			pcall(giveBack,r)
+			if r.nativeAI and r.kind==P.PED then
+				-- The new owner retired this actor during our pause. The last
+				-- unreliable snapshot may still contain its full pre-pause HP.
+				call('setCharDropsWeaponsWhenDead',r.handle,false)
+				mem.wf32(r.ptr+mem.P_ARMOUR,0)
+				if mem.f32(r.ptr+mem.P_HEALTH)>0 then call('setCharHealth',r.handle,0) end
+			end
+		end
+		r.nativeAI=nil
 		if r.id and not gone then net:sendReliable(P.DEL, P.writer(8):u8(1):u32(r.id):string()) end
 		if r.ptr then
 			copyPtr[r.ptr] = nil
@@ -2422,15 +2594,17 @@ local function dropLocal(r, gone, immediate)
 		end
 	end
 	if r.ptr then
-		if not deferred then copyPtr[r.ptr] = nil end
+		if not deferred and copyPtr[r.ptr]==r then copyPtr[r.ptr] = nil end
 		if byPtr[r.ptr] == r then byPtr[r.ptr] = nil end
 	end
 	r.handle, r.ptr, r.made, r.deadDone, r.held, r.given, r.carry, r.animA, r.animB, r.twin = nil
+	r.pauseShield=nil
+	r.carAct,r.seatWait,r.exitTryAt,r.unseat,r.remoteDoors,r.doorTasks,r.heldPose=nil,nil,nil,nil,nil,nil,nil
 	r.realMaxHp, r.hadDmg, r.trailerId, r.wheels, r.exploded, r.inCar, r.duck, r.jetpack = nil
 	r.engine, r.lights, r.siren, r.c1, r.c2, r.pj, r.hpSet, r.stuckTo = nil
 end
 
-local function pushSample(r, t, blob)
+local function pushSample(r, t, blob, now)
 	local dec = decoders[r.kind]
 	local d = dec and dec(blob)
 	if not d then return end
@@ -2438,6 +2612,7 @@ local function pushSample(r, t, blob)
 		or math.abs(d.x) > 30000 or math.abs(d.y) > 30000 or math.abs(d.z) > 30000 then
 		return
 	end
+	t = motion.unwrap(t,now or W.serverNow())
 	d.t = t
 	local ss = r.samples
 	local n = #ss
@@ -2448,26 +2623,32 @@ local function pushSample(r, t, blob)
 		if i == 0 or ss[i].t == t then return end
 		table.insert(ss, i + 1, d)
 	else
-		if n > 0 then
-			local dt = t - ss[n].t
-			if dt > 3000 then
-				for k = n, 1, -1 do ss[k] = nil end
-				n = 0
-				r.dt, r.jitter, r.poseAt = nil, nil, nil
-			elseif dt >= 20 and dt <= 400 then
-				if r.dt then
-					local j = math.abs(dt - r.dt)
-					r.jitter = r.jitter and (r.jitter * 0.85 + j * 0.15) or j
-					r.dt = r.dt * 0.8 + dt * 0.2
-				else
-					r.dt = dt
-					r.jitter = 0
-				end
+		if n>0 and t-ss[n].t>650 and proj.mode=='crazy' and r.kind==P.VEH and r.model==425
+			and r.made and r.track and not r.airPath and valid(r) and d.hp>250 and ss[n].area==d.area then
+			local pilot=byPtr[mem.u32(r.ptr+mem.V_DRIVER)]
+			if pilot and pilot.spawn and pilot.spawn:byte(1)==27 then
+				motion.rejoinFlight(r,now or W.serverNow())
 			end
 		end
+		if n>0 and (t-ss[n].t>1600 or d.area~=ss[n].area
+			or (d.x-ss[n].x)^2+(d.y-ss[n].y)^2+(d.z-ss[n].z)^2>1600) then
+			local prev = ss[n]
+			local bridge = t-prev.t>1600 and d.area==prev.area and d.car==prev.car
+				and d.to==prev.to and d.seat==prev.seat and not (d.dead or prev.dead)
+			local passenger=false
+			if bridge and r.kind==P.VEH and r.track and r.made and r.ptr and
+				((d.x-prev.x)^2+(d.y-prev.y)^2+(d.z-prev.z)^2>=900 or math.abs(d.z-prev.z)>=6) then
+				local pp=mem.playerPed()
+				passenger=pp~=0 and mem.pedInCar(pp)==r.ptr
+			end
+			for k = n, 1, -1 do ss[k] = nil end
+			n = 0
+			motion.clear(r,bridge and (passenger or math.abs(d.z-prev.z)<6),passenger)
+		end
+		if now then motion.arrival(r,d,ss[n],now) end
 		ss[n + 1] = d
 	end
-	while #ss > 12 do table.remove(ss, 1) end
+	while #ss > 24 or (#ss>3 and ss[2].t < ss[#ss].t-700) do table.remove(ss, 1) end
 	local latest = ss[#ss]
 	r.lx, r.ly, r.lz = latest.x, latest.y, latest.z
 	stats.recv = stats.recv + 1
@@ -2478,7 +2659,14 @@ function W.onNew(rd)
 	local spawn, state, at = rd:blob(), rd:blob(), rd:u32()
 	if rd.bad then return end
 	local r = ents[id]
-	if r and r.mine then return end
+	if r and r.mine then
+		if owner==myId or r.key==0 or not deadAt then return end
+		-- This actor changed hands during death. The native script owns
+		-- the old handle until the restart, so leave it alone.
+		mine[r.key]=nil
+		if r.ptr and byPtr[r.ptr]==r then byPtr[r.ptr]=nil end
+		ents[id],r=nil,nil
+	end
 	if r and (r.kind ~= kind or r.model ~= model) then
 		dropLocal(r)
 		r = nil
@@ -2528,26 +2716,21 @@ function W.onNew(rd)
 	end
 	r.owner, r.model, r.spawn = owner, model, spawn
 	pushSample(r, at, state)
+	if kind==P.VEH and not rd.bad and rd:left()>0 then motion.rideRoute(r,rd) end
 end
 
 function W.onSync(rd)
 	local t = rd:u32()
 	local n = rd:u8()
-	-- All records in one datagram share its transit delay. Sender timestamps
-	-- alone cannot reveal packets bunched up or reordered on the way here.
 	local now = W.serverNow()
-	local lag = now - t
-	if not rd.bad and lag >= 0 and lag <= 500 and n > 0 then
-		local dt = proj.lagAt and now-proj.lagAt or 0
-		local prev = dt >= 0 and dt < 1000 and proj.lagAt and proj.lagPeak or 0
-		proj.lagPeak = math.max(lag,prev - math.max(0,dt)*0.025)
-		proj.lagAt = now
-	end
 	for _ = 1, n do
 		local id, age, blob = rd:u32(), rd:u16(), rd:blob()
 		if rd.bad then return end
 		local r = ents[id]
-		if r and r.copy then pushSample(r, t - age, blob) end
+		if r and r.copy then
+			pushSample(r, t - age, blob, now)
+			if n==1 and r.kind==P.VEH and rd:left()>0 then motion.rideRoute(r,rd) end
+		end
 	end
 end
 
@@ -2558,7 +2741,7 @@ function W.onDel(rd)
 		if rd.bad then return end
 		local r = ents[id]
 		if r then
-			if not W.live then
+			if not W.live and not (W.arenaLife() and deadAt) then
 				r.handle, r.ptr, r.made, r.blip = nil
 			end
 			if r.copy then
@@ -2571,6 +2754,11 @@ function W.onDel(rd)
 					end
 				end
 				dropLocal(r, true)
+			elseif r.mine and r.pilot and r.guard then
+				-- The squad left the server while we were looking after it.
+				mine[r.key]=nil
+				if r.ptr then byPtr[r.ptr]=nil end
+				dropLocal(r,true)
 			elseif r.mine then
 				r.id = nil
 			end
@@ -2601,6 +2789,7 @@ function W.onTwin(rd)
 	r.owner, r.samples, r.spawn = owner, samples, spawn
 	ents[id] = r
 	adopt(r)
+	if r.kind==P.VEH then rides.borrow(r) end
 end
 
 -- 81.9e: main thread's idle WAIT continuation, continuation after CREATE_CHAR,
@@ -2672,7 +2861,7 @@ function proj.survivorAI(r,now)
 	local p=players[r.threat]
 	local ptr=selfTarget and mem.playerPed() or (target and target.made and valid(target) and target.ptr)
 	local _,current=mem.killTask(r.ptr)
-	if now>=r.threatUntil or (not selfTarget and (not p or p.afk)) or isCoopWaveMode()
+	if now>=r.threatUntil or (not selfTarget and (not p or p.paused)) or isCoopWaveMode()
 		or (ptr and ptr~=0 and mem.f32(ptr+mem.P_HEALTH)<=0) then
 		if current==r.threatPtr or current==0 then
 			call('clearCharTasks',r.handle)
@@ -2690,27 +2879,55 @@ function proj.survivorAI(r,now)
 	end
 end
 
+-- A rendered copy can have dummy ammunition. Never lend it to a combat
+-- task or put it back into the real inventory of an original companion.
+function proj.combatAmmo(r,s)
+	if not s or not s.w or s.w==0 or not s.ammo then return end
+	local slot=weapons.slot(s.w)
+	if not slot or slot<0 or slot>12 then return end
+	local p=r.ptr+mem.P_WEAPONS+slot*mem.WEAPON_SIZE
+	if mem.i32(p)~=s.w or mem.u32(p+12)>65535 then return end
+	mem.w32(p+12,s.ammo)
+	if mem.u32(p+8)>s.ammo then mem.w32(p+8,s.ammo) end
+end
+
 -- Vehicles move to whoever drives them; anything with twins goes to one of
 -- them when its owner lets go.
-function W.onOwner(rd)
-	local id, owner = rd:u32(), rd:u16()
+proj.aircraft = require 'zamp.aircraft'
+
+function W.onOwner(rd,flightID,flightOwner)
+	local id, owner
+	if flightID then id,owner=flightID,flightOwner else id,owner=rd:u32(),rd:u16() end
 	local r = ents[id]
-	local transfer = rd:left() > 0 and rd:u8() or 0
-	local handoff = transfer == 1
+	local transfer = not flightID and rd:left() > 0 and rd:u8() or 0
+	local pilot, returning = transfer==3, transfer==4
+	local handoff = transfer==1 or pilot or returning
 	local carState = transfer == 2 and rd:blob() or nil
 	local resume = owner == myId and handoff
 	local sp = handoff and rd:left()>0 and rd:u8() or 0
 	local pt = handoff and rd:left()>0 and rd:u8() or 23
-	if pt==26 and r and r.spawn and r.spawn:byte(1)==26 and r.spawn:byte(6)==1 then
+	if transfer==1 and pt==26 and r and r.spawn and r.spawn:byte(1)==26 and r.spawn:byte(6)==1 then
 		r.spawn=r.spawn:sub(1,5)..string.char(2)
 	end
-	local sc = resume and sp>0 and W.live and W.specialSlots(sp)
-	local refused = resume and (not r or not r.copy or not W.live or deadAt or not r.made or not valid(r)
-		or not r.samples or not r.samples[1] or r.samples[#r.samples].dead or r.inCar
+	local threat, threatMs
+	if transfer==1 and pt==26 and rd:left()>=4 then threat,threatMs=rd:u16(),rd:u16() end
+	local pose
+	if pilot or returning then pose=decodePed(rd:blob()) end
+	local transferHp,transferAr
+	if resume and rd:left()>=3 then transferHp,transferAr=rd:u16(),rd:u8() end
+	local sc = resume and not pilot and not returning and sp>0 and W.live and W.specialSlots(sp)
+	-- A temporary peer must not start a second native mission thread. Only
+	-- the game with the original handle may resume it from the final pose.
+	local badPose=(pilot or returning) and (rd.bad or not pose or pose.dead or pose.hp<=0 or pose.car~=0
+		or not (math.abs(pose.x)<=30000 and math.abs(pose.y)<=30000 and math.abs(pose.z)<=30000)
+		or not r or (returning and not (r.adopted and r.nativeAI)) or (pilot and r.adopted))
+	local refused = resume and (badPose or not r or not r.copy or not W.live
+		or (deadAt and not (returning and W.arenaLife())) or not r.made or not valid(r)
+		or (not pose and (not r.samples or not r.samples[1] or r.samples[#r.samples].dead)) or r.inCar
 		or r.kind ~= P.PED or not r.spawn or r.spawn:byte(1) ~= pt or r.spawn:byte(5) ~= sp
-		or (pt~=23 and (sp~=0 or r.spawn:byte(6)~=(pt==26 and 2 or 1) or r.adopted or mem.pedInCar(r.ptr)~=0
+		or (pt~=23 and (sp~=0 or r.spawn:byte(6)~=(pt==26 and transfer==1 and 2 or 1) or (r.adopted and not returning) or mem.pedInCar(r.ptr)~=0
 			or (pt~=26 and pt~=25 and pt~=27 and pt~=28 and pt~=29)))
-		or (sp>0 and (not sc or r.adopted or r.model~=mem.i32(mem.scmBase()+spec.resume[sp][4])
+		or (sp>0 and not pose and (not sc or r.adopted or r.model~=mem.i32(mem.scmBase()+spec.resume[sp][4])
 			or mem.u8(r.ptr+mem.E_AREA)~=mem.u8(mem.playerPed()+mem.E_AREA))))
 	if refused then
 		-- The copy may have streamed out between selection and delivery.
@@ -2722,7 +2939,7 @@ function W.onOwner(rd)
 		return
 	end
 	if not r then return end
-	if r.owner ~= owner then r.pin,r.prey,r.poseAt,r.walkAt=nil,nil,nil,nil end
+	if r.owner ~= owner then r.pin,r.prey=nil,nil; motion.clear(r) end
 	if not W.live then
 		r.owner = owner
 		return
@@ -2734,8 +2951,14 @@ function W.onOwner(rd)
 		if pt==23 and r.kind == P.PED and r.handle and valid(r) then
 			pcall(dropBackpack, r.handle, false)
 		end
-		local last = r.samples and r.samples[#r.samples]
+		local last = pose or (r.samples and r.samples[#r.samples])
+		if pose then
+			r.samples={pose}
+			r.shotW,r.shotAmmo,r.shotNext=nil,nil,nil
+		end
 		local hadClaim = r.claimKey ~= nil
+		if last and transferHp then last.hp,last.ar=transferHp,transferAr end
+		if r.heldPose and r.ptr and valid(r) then proj.releasePose(r,r.ptr) end
 		if carState and not rd.bad and r.kind == P.VEH and valid(r) then
 			local car = decodeVeh(carState)
 			-- A new driver already has local control. A passenger may be
@@ -2746,8 +2969,11 @@ function W.onOwner(rd)
 				pcall(W.applyRide,r,car,car,1,0)
 			end
 		end
+		proj.unclip(r)
 		r.copy, r.mine, r.owner, r.claiming = nil, true, myId, nil
-		local adopted = r.adopted
+		if r.loan then rides.returnCar(r) end
+		local adopted, scripted = r.adopted, r.nativeAI
+		r.nativeAI=nil
 		if adopted then
 			r.key = r.twinKey
 			if r.ptr and valid(r) then giveBack(r) end
@@ -2757,9 +2983,9 @@ function W.onOwner(rd)
 		r.claimKey, r.last, r.hpSet = nil, nil, nil
 		r.sentAt, r.samples, r.deadDone, r.seen = 0, nil, nil, scanTick
 		r.hadDmg, r.extAt, r.trailerId, r.wheels, r.wheelsHold, r.exploded, r.engine, r.lights, r.siren, r.c1, r.c2, r.pj = nil
-		r.dt, r.jitter, r.poseAt = nil, nil, nil
+		motion.clear(r)
 		mine[r.key] = r
-		if not adopted and not hadClaim and r.key and r.key ~= 0 then
+		if not flightID and (returning or not adopted and not hadClaim) and r.key and r.key ~= 0 then
 			-- Sync our real local key to the server so future re-announces never duplicate.
 			net:sendReliable(P.CLAIM, P.writer(8):u32(id):u32(r.key):string())
 		end
@@ -2776,6 +3002,15 @@ function W.onOwner(rd)
 					call('setCharKeepTask', r.handle, false)
 				end
 				r.realMaxHp = nil
+				if pose then
+					if pilot and pt~=23 then weapons.dress(r,r.handle,r.ptr,pose.w,pose.ammo,pose.gear) end
+					if pt~=23 then proj.combatAmmo(r,pose) end
+					mem.setPos(r.ptr,pose.x,pose.y,pose.z)
+					mem.setHeadingMatrix(r.ptr,pose.h)
+					mem.setVel(r.ptr,pose.vx,pose.vy,pose.vz)
+					mem.syncRW(r.ptr)
+					r.pilot=pilot or nil
+				end
 				if last then
 					mem.wf32(r.ptr + mem.P_HEALTH, math.max(1, last.hp or 100))
 					mem.wf32(r.ptr + mem.P_ARMOUR, last.ar or 0)
@@ -2785,22 +3020,47 @@ function W.onOwner(rd)
 				if resume then
 					call('clearCharTasksImmediately', r.handle)
 					call('setCharKeepTask', r.handle, true)
-					if sc then
+					if pt==23 and not scripted and (pilot or sp==0) then proj.zombieCombat(r,last) end
+					if scripted then
+						-- A second handoff can return an actor to its own game.
+						-- Its script, not the inherited actor timer, owns deletion.
+						if pt~=23 then
+							local dm=mem.i32(mem.scmBase()+0xBC58) -- DEC_PEOPLE
+							if dm>0 then call('setCharDecisionMaker',r.handle,dm) end
+							call('setCharCantBeDraggedOut',r.handle,false)
+							call('setCharStayInCarWhenJacked',r.handle,false)
+						end
+						if pt~=26 and not (pt==23 and (returning or mem.infected(mem.scmBase()))) then call('taskKillCharOnFoot',r.handle,PLAYER_PED) end
+					elseif sc then
 						spec.attach(r,sp,sc,last)
 					else
-						if pt==26 then
+						if pt==26 and pilot then
+							-- Defend the spot without recruiting the actor into our group.
+							r.guard={pose.x,pose.y,pose.z}
+							call('setCharRelationship',r.handle,0,0)
+							call('setCharRelationship',r.handle,0,26)
+							call('setCharRelationship',r.handle,0,28)
+						elseif pt==26 then
 							-- The new simulation peer is not the survivor's leader.
 							call('taskWanderStandard',r.handle)
-							if rd:left()>=4 then
-								r.threat=rd:u16()
-								r.threatUntil=clock()+math.min(60000,rd:u16())
+							if threat and threat>0 then
+								r.threat=threat
+								r.threatUntil=clock()+math.min(60000,threatMs)
 							end
 						else
 							if pt~=23 then r.aggressor=true end
-							call('taskKillCharOnFoot', r.handle, PLAYER_PED)
+							if pt==23 and (pilot and sp==0 or mem.infected(mem.scmBase())) then
+								-- The temporary simulator is not automatically the
+								-- victim. The normal hearing/target radius still applies.
+								call('taskWanderStandard',r.handle)
+							else
+								call('taskKillCharOnFoot', r.handle, PLAYER_PED)
+							end
 						end
 						r.inherited = true
-						r.waveSlot = proj.mode == 'crazy' and 54660 or ((proj.mode or ''):match('^hold') and 54288 or nil)
+						if not r.guard or W.arenaLife() then
+							r.waveSlot = proj.versus and 54672 or proj.mode == 'crazy' and 54660 or ((proj.mode or ''):match('^hold') and 54288 or nil)
+						end
 						if r.waveSlot then r.wave = mem.i32(mem.scmBase()+r.waveSlot) end
 					end
 				end
@@ -2812,16 +3072,23 @@ function W.onOwner(rd)
 				end
 			end
 		end
-		if not adopted and r.handle then
+		if not flightID and not adopted and r.handle then
 			if r.kind == P.VEH then call('markCarAsNoLongerNeeded', r.handle)
 			elseif r.kind == P.PED and not resume then call('markCharAsNoLongerNeeded', r.handle) end
 		end
 		log((r.kind == P.VEH and 'машина ' or 'сущность ') .. id .. ' теперь моя')
 	elseif owner ~= myId and r.mine then
 		mine[r.key] = nil
-		r.inherited,r.waveSlot,r.wave,r.retireAt = nil,nil,nil,nil
+		local inherited = r.inherited
+		r.pilot,r.guard=nil,nil
+		r.inherited,r.waveSlot,r.wave,r.retireAt,r.pace = nil,nil,nil,nil,nil
 		r.resumeKind,r.resumeThread,r.resumeHp = nil,nil,nil
-		local anchored = r.anchor and r.anchor ~= 0
+		-- A running ZOMBSYS thread can resume inside its animation check
+		-- (0611) after a wait. Its original handle stays valid until the
+		-- thread itself retires it. Only camp twins are given back alive.
+		r.nativeAI=handoff and r.kind==P.PED and not inherited
+		if flightID then r.anchor=0 end
+		local anchored = r.nativeAI or r.anchor and r.anchor ~= 0
 		r.mine, r.copy, r.owner, r.claiming, r.samples = nil, true, owner, nil, {}
 		r.hadDmg, r.extAt = nil, nil
 		r.made = true
@@ -2829,17 +3096,24 @@ function W.onOwner(rd)
 		-- freeze while waiting for the new owner's first SYNC.
 		if r.ptr and valid(r) then
 			local b = blobOf(r)
-			if b then pushSample(r, math.floor(W.serverNow()), b) end
+			if b then pushSample(r, math.floor(W.serverNow())-1000, b) end
 		end
 		if anchored then
 			r.adopted, r.twinKey = true, r.key
 			if r.ptr then adopt(r) end
 		end
-		if r.ptr then
+		if r.ptr and valid(r) then
 			copyPtr[r.ptr] = r
 			mem.physFlag(r.ptr, mem.PF_DONT_APPLY_SPEED, true)
-			if r.kind == P.VEH then
+			if r.kind==P.PED and (not anchored or r.nativeAI) then
+				if mem.pedInCar(r.ptr)==0 then call('clearCharTasksImmediately',r.handle) end
+				proj.quiet(r.handle,r.ptr)
+				mem.w32(r.ptr+mem.P_HIT_BY,0)
+			end
+			if r.kind == P.VEH and not flightID then
 				local drv = mem.u32(r.ptr + mem.V_DRIVER)
+				rides.borrow(r)
+				if drv~=0 and drv==mem.playerPed() and rides.enabled then rides.release(r,0) end
 				if drv ~= 0 and drv ~= mem.playerPed() and not copyPtr[drv] then
 					local h = call('getCharPointerHandle', drv)
 					if h then call('warpCharFromCarToCoord', h, r.lx or 0, (r.ly or 0) + 3, (r.lz or 0) + 1) end
@@ -2856,79 +3130,72 @@ function W.onOwner(rd)
 	end
 end
 
--- Adaptive interpolation delay per entity so the buffer does not constantly
--- starve when send intervals, ping or jitter exceed a fixed constant.
-local function renderDelay(r)
-	local halfRtt = math.min(pingMs, 200) * 0.55
-	local jit = math.min(r.jitter or 0, 80) * 1.2
-	if r.id and r.id < P.FIRST_WORLD_ID then
-		local d = math.max(55, halfRtt + (r.dt or 33) * 1.1 + jit + 15)
-		return math.min(d, 140)
-	elseif r.kind == P.VEH then
-		local d = math.max(70, halfRtt + (r.dt or 45) * 1.2 + jit + 15)
-		return math.min(d, 200)
-	else
-		local d = math.max(75, halfRtt + (r.dt or 45) * 1.2 + jit + 15)
-		return math.min(d, 190)
-	end
-end
-
-local MAX_EXTRAP = 120
-
--- Changing the interpolation delay instantaneously can rewind a running ped.
--- Ease the playback clock, not the position, so real jumps remain intact.
-function proj.poseTime(r, now)
-	local target = now - renderDelay(r)
-	if r.kind ~= P.PED and r.kind ~= P.VEH then return target end
-	if proj.lagAt and now-proj.lagAt < 1000 then
-		local spacing = math.min(100,r.dt or 33)
-		target = math.min(target,now-math.min(300,proj.lagPeak+spacing*1.5))
-	end
-	if r.poseAt then
-		local dt = now - r.poseAt
-		if dt >= 0 and dt <= 400 then
-			local nextTime = r.poseTime + dt
-			target = math.max(nextTime - dt * 0.15, math.min(nextTime + dt * 0.15, target))
+function W.onAir(rd)
+	local car,driver,old,owner = rd:u32(),rd:u32(),rd:u16(),rd:u16()
+	local at,cb,pb = rd:u32(),rd:blob(),rd:blob()
+	if rd.bad or proj.mode~='crazy' or (myId~=old and myId~=owner) then return end
+	local c,d,flight = ents[car],ents[driver],proj.aircraft
+	if old==myId then
+		if not W.live then return end
+		local wreck=false
+		if c and d and c.mine and d.mine then
+			flight.release(c,d)
+			-- A disconnected pilot can crash after the other game has
+			-- taken over. GTA cannot restore a wreck by changing its HP.
+			local authoritative=decodeVeh(cb)
+			wreck=authoritative and authoritative.hp>250 and valid(c) and c.model==425
+				and mem.f32(c.ptr+mem.V_HEALTH)<=250 and mem.playerPed()~=0 and mem.pedInCar(mem.playerPed())~=c.ptr
 		end
+		-- Change the pilot first. The helicopter must keep its driver.
+		if d and d.mine then
+			W.onOwner(nil,driver,owner)
+			if wreck then dropLocal(d,true,true); d.samples={} end
+			pushSample(d,at,pb)
+		end
+		if c and c.mine then
+			W.onOwner(nil,car,owner)
+			motion.rejoinFlight(c,W.serverNow(),wreck)
+			if wreck then dropLocal(c,true,true); c.samples={} end
+			pushSample(c,at,cb)
+		end
+		return
 	end
-	r.poseAt, r.poseTime = now, target
-	return target
+	local v,p = decodeVeh(cb),decodePed(pb)
+	local sc,addr
+	if W.live and flight.pair(c,d,valid) and c.owner==old and v and v.hp>250 and p and p.hp>0
+		and not p.dead and p.car==car and p.seat==0 and math.abs(v.x)<=30000 and math.abs(v.y)<=30000 and math.abs(v.z)<=30000 then
+		sc,addr=flight.available()
+	end
+	if not sc then
+		-- The round may have changed during delivery. Don't leave an
+		-- unpiloted pair or overwrite an already running mission.
+		net:sendReliable(P.DEL,P.writer(9):u8(2):u32(driver):u32(car):string())
+		for _,id in ipairs({driver,car}) do
+			local r=ents[id]
+			if r and r.copy and r.owner==old then
+				if W.live then dropLocal(r,true) end
+				ents[id]=nil
+			end
+		end
+		return
+	end
+	c.hpSet,c.airPending,c.airPath=nil,nil,nil
+	-- Keep the metre or two the observer already predicted while the
+	-- server was waiting for the old host. Resume the last real velocity.
+	local x,y,z=mem.pos(c.ptr)
+	if x and (x-v.x)^2+(y-v.y)^2+(z-v.z)^2<=25 then v.x,v.y,v.z=x,y,z end
+	motion.clear(c)
+	W.applyRide(c,v,v,1,0)
+	W.onOwner(nil,driver,owner)
+	W.onOwner(nil,car,owner)
+	c.anchor,d.anchor,d.inCar=0,0,nil
+	mem.wf32(d.ptr+mem.P_HEALTH,p.hp)
+	flight.attach(sc,addr,c,d,call)
 end
 
--- Interpolate between the two samples around render time t.
-local function sampleAt(ss, t)
-	local n = #ss
-	if n == 0 then return nil end
-	if n == 1 or t <= ss[1].t then return ss[1], ss[1], 0, 0 end
-	if t >= ss[n].t then
-		local over = math.min(t - ss[n].t, MAX_EXTRAP)
-		return ss[n], ss[n], 0, over
-	end
-	for i = n - 1, 1, -1 do
-		local a = ss[i]
-		if a.t <= t then
-			local b = ss[i + 1]
-			return a, b, b.t > a.t and (t - a.t) / (b.t - a.t) or 0, 0
-		end
-	end
-	return ss[1], ss[1], 0, 0
-end
+local MAX_EXTRAP = motion.extrap
 
 local function lerp(a, b, k) return a + (b - a) * k end
-
-local function interpPos(a, b, k, over)
-	local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
-	if dx * dx + dy * dy + dz * dz > 40 * 40 then
-		return b.x, b.y, b.z
-	end
-	local x, y, z = lerp(a.x, b.x, k), lerp(a.y, b.y, k), lerp(a.z, b.z, k)
-	if over > 0 then
-		-- Damped extrapolation: full speed at over=0, smoothly braking to 0 at MAX_EXTRAP.
-		local f = (over * (1 - over / (2 * MAX_EXTRAP))) / 20
-		x, y, z = x + b.vx * f, y + b.vy * f, z + b.vz * f
-	end
-	return x, y, z
-end
 
 local function lerpAngle(a, b, k)
 	local d = (b - a + math.pi) % TWO_PI - math.pi
@@ -2946,9 +3213,16 @@ local function pedTypeFor(r)
 	return t
 end
 
-local function modelReady(model)
-	if truthy(call('hasModelLoaded', model)) then return true end
-	call('requestModel', model)
+local function modelReady(model,r)
+	if model and model>=0 and model<20000 and truthy(call('hasModelLoaded',model)) then return true end
+	-- Pending streams or a missing optional model must not hold all six
+	-- creation slots every frame and starve unrelated players and vehicles.
+	if mem.available(model) then
+		call('requestModel',model)
+		if r then r.retryAt=clock()+65 end
+	elseif r then
+		r.retryAt=clock()+2500
+	end
 	return false
 end
 
@@ -2957,7 +3231,7 @@ end
 -- Zombie Andreas keeps an empty one (type 0) in $48224.
 local EMPTY_DM = 48224
 
-local function quiet(h, ptr)
+function proj.quiet(h, ptr)
 	local dm = mem.i32(mem.scmBase() + EMPTY_DM)
 	if dm > 0 then call('setCharDecisionMaker', h, dm) end
 	call('setCharSuffersCriticalHits', h, false)
@@ -3020,7 +3294,7 @@ local function makeCopy(r, s)
 				return
 			end
 		end
-		if not modelReady(r.model) then return end
+		if not modelReady(r.model,r) then return end
 		r.awaitCar=nil
 		local h = call('createChar', pedTypeFor(r), r.model, s.x, s.y, s.z - 1)
 		local ptr = mem.fromHandle(mem.PED_POOL, mem.PED_SIZE, h)
@@ -3032,7 +3306,7 @@ local function makeCopy(r, s)
 		if not groupReady(mem.i32(ptr + mem.P_MOTION)) then mem.wi32(ptr + mem.P_MOTION, 0) end
 		r.handle, r.ptr = h, ptr
 		copyPtr[ptr], byPtr[ptr] = r, r
-		quiet(h, ptr)
+		proj.quiet(h, ptr)
 		if s.light ~= nil then mem.wf32(ptr + mem.PH_LIGHT, s.light) end
 		mem.setPos(ptr, s.x, s.y, s.z)
 		mem.setHeadingMatrix(ptr, s.h or 0)
@@ -3044,7 +3318,7 @@ local function makeCopy(r, s)
 			mem.w8(ptr + mem.E_AREA, s.area)
 		end
 		local bm = r.spawn and #r.spawn >= 4 and (r.spawn:byte(3) + r.spawn:byte(4) * 256) or 0
-		if bm > 0 and mem.u32(ptr + 0x18) ~= 0 then giveBackpack(h, bm) end
+		if bm > 0 and not s.infected and mem.u32(ptr + 0x18) ~= 0 then giveBackpack(h, bm) end
 		-- Give remote NPCs minimap-only dots via CRadar according to current mode:
 		-- survival*/escape*: all NPCs; crazy/hold/versus/mutation/war*: special infected + squad only.
 		if not (r.spawn and r.spawn:byte(2) == 1) then
@@ -3059,13 +3333,13 @@ local function makeCopy(r, s)
 			end
 		end
 	elseif r.kind == P.VEH then
-		if not modelReady(r.model) then return end
+		if not modelReady(r.model,r) then return end
 		-- Deduplicate any unoccupied local car of the exact same model stacked
 		-- within 2.5 m (prevents car duplication after driver death or /tp).
 		local pp = mem.playerPed()
 		local myCar = pp ~= 0 and mem.pedInCar(pp) or 0
 		for _, mr in pairs(mine) do
-			if mr.kind == P.VEH and mr.ptr and mr.ptr ~= myCar and mr.model == r.model
+			if mr.kind == P.VEH and not mr.garageSlot and mr.ptr and mr.ptr ~= myCar and mr.model == r.model
 				and valid(mr) and mem.u32(mr.ptr + mem.V_DRIVER) == 0 then
 				local mx, my, mz = mem.pos(mr.ptr)
 				local occupied = false
@@ -3143,9 +3417,9 @@ local function makeCopy(r, s)
 		r.hpSet = s.hp
 		if r.model == 425 or r.model == 520 then call('requestModel', 345) end
 	elseif r.kind == P.PICKUP then
-		local twin = findTwin(s.x, s.y, s.z, r.model)
+		local twin = findTwin(s.x, s.y, s.z, r.model, true)
 		if twin then
-			r.twin, r.ptr = true, twin
+			r.twin, r.ptr, r.twinPeer = true, twin, copyPtr[twin]
 		else
 			local rd = P.reader(r.spawn or '')
 			local typ, ammo = rd:u8(), rd:u32()
@@ -3153,7 +3427,7 @@ local function makeCopy(r, s)
 			if typ == 8 or typ == 19 then
 				h = call('createMoneyPickup', s.x, s.y, s.z, math.max(1, ammo), false)
 			else
-				if not modelReady(r.model) then return end
+				if not modelReady(r.model,r) then return end
 				if ammo > 0 then
 					h = call('createPickupWithAmmo', r.model, 3, ammo, s.x, s.y, s.z)
 				else
@@ -3169,7 +3443,7 @@ local function makeCopy(r, s)
 			copyPtr[r.ptr] = r
 		end
 	else
-		if not modelReady(r.model) then return end
+		if not modelReady(r.model,r) then return end
 		local h = call('createObject', r.model, s.x, s.y, s.z)
 		local ptr = mem.fromHandle(mem.OBJ_POOL, mem.OBJ_SIZE, h)
 		if not ptr then
@@ -3182,14 +3456,17 @@ local function makeCopy(r, s)
 		mem.setBasis(ptr, s.rx, s.ry, s.rz, s.fx, s.fy, s.fz)
 		mem.setPos(ptr, s.x, s.y, s.z)
 		mem.syncRW(ptr)
-		call('setObjectCollision', h, true)
+		proj.objectFlags(ptr,h,s)
 		if s.area ~= nil then mem.w8(ptr + mem.E_AREA, s.area) end
 	end
 	r.made = true
 end
 
 local function alive(r)
-	if r.twin then return pickupLive(r.ptr) end
+	if r.twin then
+		local s=r.samples[#r.samples]
+		return s and pickupLive(r.ptr) and mem.i16(r.ptr+0x18)==r.model and proj.samePickup(s.x,s.y,s.z,pickupPos(r.ptr))
+	end
 	if not r.handle then return false end
 	return valid(r)
 end
@@ -3444,6 +3721,25 @@ function W.isCopy(ptr)
 end
 
 -- Apply the same visible damage to a local garage car and a network copy.
+function proj.applyDoorMotion(r,a,b,k)
+	local ptr,now=r.ptr,clock()
+	for i=0,5 do
+		if mem.u8(ptr+mem.V_DOORS+i)~=4 and not rides.taskDoor(r,i,now) then
+			local want=rides.remoteDoor(r,i,now)
+			if not want and a then
+				want=lerp(a.doorAng and a.doorAng[i+1] or 0,b.doorAng and b.doorAng[i+1] or 0,k)
+			end
+			if want and math.abs(rides.ratio(ptr,i)-want)>0.005 then
+				local d=ptr+0x5B8+i*0x18
+				if math.abs(mem.f32(d)-mem.f32(d+4))>0.01 then
+					pcall(proj.setDoorAngle,ptr,0,proj.doorNodes[i],i,want,false)
+				end
+			end
+		end
+	end
+end
+
+proj.undamaged={doors={0,0,0,0,0,0},panels=0,lights=0}
 function W.applyCarDamage(ptr,h,s)
 	for i = 0, 5 do
 		local want = s.doors[i + 1]
@@ -3474,8 +3770,7 @@ function W.applyCarDamage(ptr,h,s)
 		for i=0,5 do
 			local door=ptr+0x5B8+i*0x18
 			if s.open[i+1]>0 and s.doors[i+1]~=4 and math.abs(mem.f32(door))>0.01 then
-				pcall(proj.openDoor,door,s.open[i+1]/255)
-				pcall(proj.updateDoor,ptr,i,0)
+				pcall(proj.setDoorAngle,ptr,0,proj.doorNodes[i],i,s.open[i+1]/255,false)
 			end
 		end
 	end
@@ -3539,6 +3834,57 @@ function proj.squadTarget(r)
 		and W.serverNow()-last.t<1800 and mem.f32(r.ptr+mem.P_HEALTH)>0
 end
 
+-- Team allegiance comes from INF_SIDE, including the brief unarmed
+-- interval between two survivor loadouts. Paused players are not targets.
+function proj.enemyPlayer(c)
+	if not proj.versus or not c or not c.spawn or c.spawn:byte(2)~=1 then return false end
+	if c.mine then return c.key==0 and mem.infected(mem.scmBase()) and c.ptr==mem.playerPed() and mem.f32(c.ptr+mem.P_HEALTH)>0 end
+	local p=players[c.id]
+	local last=c.samples and c.samples[#c.samples]
+	return p and not p.paused and c.copy and c.made and not c.deadDone and valid(c)
+		and last and last.infected and not last.dead and last.hp>0 and W.serverNow()-last.t<1800
+end
+
+-- A temporary guard defends the spot the owner left. Native PEPL_S
+-- already fights local opponents. Give it a visible infected peer when
+-- idle and free it from an opponent who has paused or changed sides.
+function proj.defend(r,now)
+	local g=r.guard or r.arenaCombat
+	if not g then g={}; r.arenaCombat=g end
+	if now<(g.check or 0) then return end
+	g.check=now+350
+	local _,victim=mem.killTask(r.ptr)
+	local sx,sy,sz=mem.pos(r.ptr)
+	if not sx or mem.pedInCar(r.ptr)~=0 then return end
+	local area=mem.u8(r.ptr+mem.E_AREA)
+	local chosen,score=nil,35*35
+	if not r.guard and victim~=0 then
+		local c=byPtr[victim]
+		if not c or not c.copy or not players[c.id] or proj.enemyPlayer(c) then return end
+	end
+	for _,c in pairs(ents) do
+		if c.kind==P.PED and c.handle and c.spawn and
+			((r.guard and c.spawn:byte(1)==23 and c.spawn:byte(2)==0
+				and ((c.mine and valid(c) and mem.f32(c.ptr+mem.P_HEALTH)>0 and mem.pedInCar(c.ptr)==0)
+					or proj.squadTarget(c)))
+			or ((r.guard or c.copy) and proj.enemyPlayer(c))) and mem.u8(c.ptr+mem.E_AREA)==area then
+			local x,y,z=mem.pos(c.ptr)
+			if x and (not r.guard or (x-g[1])^2+(y-g[2])^2+(z-g[3])^2<35*35) then
+				local d=(x-sx)^2+(y-sy)^2+(z-sz)^2
+				if victim==c.ptr then return end
+				if d<score and call('isLineOfSightClear',sx,sy,sz+0.6,x,y,z+0.4,true,true,false,true,false) then
+					chosen,score=c,d
+				end
+			end
+		end
+	end
+	if victim~=0 then call('clearCharTasks',r.handle) end
+	if chosen and now>=(g.nextTask or 0) then
+		g.nextTask=now+1100
+		call('taskKillCharOnFoot',r.handle,chosen.handle)
+	end
+end
+
 local function holdFire(now)
 	if now < holdFireAt then return end
 	holdFireAt = now + 250
@@ -3557,7 +3903,7 @@ local function holdFire(now)
 				local p = isPl and players[id]
 				if proj.squadTarget(r) then
 					cands[#cands+1] = {r=r, infected=true, bias=(r.spawn:byte(5) or 0)>0 and -4 or 0}
-				elseif isPl and isHostilePlayer(id, now) and not (p and p.afk) then
+				elseif isPl and isHostilePlayer(id, now) and not (p and p.paused) then
 					cands[#cands + 1] = {r = r, bias = 0}
 				elseif not isPl and r.owner and isHostilePlayer(r.owner, now) and inSquad(r.ptr) then
 					cands[#cands + 1] = {r = r, bias = 3}
@@ -3566,7 +3912,11 @@ local function holdFire(now)
 		end
 	end
 	for _, r in pairs(mine) do
-		if r.kind == P.PED and r.key ~= 0 and valid(r) and inSquad(r.ptr) and mem.f32(r.ptr + mem.P_HEALTH) > 0 then
+		local fighter=proj.versus and r.kind==P.PED and r.key~=0 and r.spawn
+			and r.spawn:byte(1)==26 and r.spawn:byte(6)==1
+		if (r.guard or fighter) and valid(r) and mem.f32(r.ptr+mem.P_HEALTH)>0 then
+			proj.defend(r,now)
+		elseif not r.guard and r.kind == P.PED and r.key ~= 0 and valid(r) and inSquad(r.ptr) and mem.f32(r.ptr + mem.P_HEALTH) > 0 then
 			local _, victim = mem.killTask(r.ptr)
 			if victim ~= 0 then
 				local vc = copyPtr[victim]
@@ -3610,35 +3960,18 @@ local function holdFire(now)
 	end
 end
 
-local function sendHit(target, attacker, weapon, damage, piece)
+local function sendHit(target, attacker, weapon, damage, piece, action)
 	if damage < 0.5 then return end
 	if not piece or piece < 3 or piece > 9 then piece = 3 end
 	local w = P.writer(16)
 	w:u32(target):u32(attacker or 0):u8(math.max(0, math.min(255, weapon or 0)))
-	w:u16(math.min(65535, math.floor(damage * 10 + 0.5))):u8(piece):u8(0)
+	w:u16(math.min(65535, math.floor(damage * 10 + 0.5))):u8(piece):u8(action or 0)
 	net:sendReliable(P.HIT, w:string())
 end
 
 -- Simulation and Present must use the same pose or the second pass undoes separation.
 function proj.copyPedPose(r, a, b, k, over, area)
-	local x, y, z = interpPos(a, b, k, over)
-	-- Bound short catch-up corrections only on foot. Keep the vertical
-	-- trajectory, scripted lunges, real impulses and teleports untouched.
-	local now = r.poseAt
-	local dt = now and r.walkAt and now-r.walkAt
-	if dt and dt >= 0 and dt < 200 and r.walkArea == area and proj.lagAt
-		and now-proj.lagAt < 1000 and proj.lagPeak > 75 and not b.jetpack
-		and (not r.spawn or (r.spawn:byte(5) or 0)==0) and math.abs(z-r.walkZ)<0.35
-		and a.vx*a.vx+a.vy*a.vy < 0.04 and b.vx*b.vx+b.vy*b.vy < 0.04
-		and math.abs(b.vz)<0.08 then
-		local dx,dy = x-r.walkX,y-r.walkY
-		local d2,limit = dx*dx+dy*dy,dt*0.0095
-		if d2 > limit*limit and d2 < 2.25 then
-			local scale = limit/math.sqrt(d2)
-			x,y = r.walkX+dx*scale,r.walkY+dy*scale
-		end
-	end
-	r.walkAt,r.walkX,r.walkY,r.walkZ,r.walkArea = now,x,y,z,area
+	local x, y, z = motion.position(r,a,b,k,over)
 	local heading = lerpAngle(a.h, b.h, k)
 	local pp = mem.playerPed()
 	if pp ~= 0 and mem.pedInCar(pp) == 0 and mem.u8(pp + mem.E_AREA) == area then
@@ -3648,7 +3981,7 @@ function proj.copyPedPose(r, a, b, k, over, area)
 			-- A Charger closes to ~0.70 m during FightB on its owner. Pushing
 			-- it out to Tank distance makes the same swing miss visually.
 			local minSep = sp == 1 and 1.15 or (sp == 3 and 0.70 or 0.88)
-			if sp == 2 and b.pin == myId then minSep = 0 end
+			if b.pin==myId and (sp==2 or proj.versus and b.infected and r.model==16989) then minSep=0 end
 			local dx, dy = x - px, y - py
 			local d2 = dx * dx + dy * dy
 			if d2 < minSep * minSep then
@@ -3713,16 +4046,61 @@ function proj.copyJet(r, now)
 	call('freezeObjectPosition',h,true)
 end
 
+-- A stopped owner has no future animation keys. Hold its actual pose once.
+-- Only touch associations that still exist in the current clump when releasing.
+function proj.releasePose(r,ptr)
+	local held=r.heldPose
+	if not held then return end
+	for _,a in ipairs(mem.anims(ptr,anims)) do
+		local was=held[a.ptr]
+		if was and was.hash==a.hash and was.group==a.group and was.id==a.id then
+			mem.w16(a.ptr+0x2E,bit.bor(a.flags,1))
+		end
+	end
+	r.heldPose,r.animA,r.animB=nil,nil,nil
+end
+
+function proj.holdPose(r,ptr,now)
+	local held=r.heldPose
+	if not held then
+		held={}
+		r.heldPose=held
+		pcall(seats.endDriveBy,ptr)
+		if proj.a3d and proj.a3d.setAimPitch then pcall(proj.a3d.setAimPitch,ptr,0,0) end
+	end
+	if held.next and now<held.next then return end
+	held.next=now+120
+	for _,a in ipairs(mem.anims(ptr,anims)) do
+		if a.blend>0 and a.delta>=0 and bit.band(a.flags,1)~=0 then
+			held[a.ptr]=a
+			mem.w16(a.ptr+0x2E,a.flags-1)
+		end
+	end
+end
+
 local function driveCopyPed(r, a, b, k, over)
 	local ptr, h = r.ptr, r.handle
 	local s = (k >= 0.5) and b or a
 	if not s.jetpack or s.dead or s.car ~= 0 then proj.dropJet(r) end
+	r.seatBusy=nil
+	local owner=players[r.owner]
+	local paused=(owner and owner.paused) or (r.lastArrival and W.serverNow()-r.lastArrival>1650)
+	if r.heldPose and (not paused or s.dead or r.carAct or r.unseat) then proj.releasePose(r,ptr) end
+	local shield=owner and r.id==r.owner and owner.paused and not s.dead or false
+	if shield~=(r.pauseShield or false) then
+		r.pauseShield=shield
+		call('setCharProofs',h,shield,shield,shield,shield,shield)
+		call('setCharCanBeDamaged',h,not shield)
+		mem.w32(ptr+mem.P_HIT_BY,0)
+		mem.wf32(ptr+mem.P_HEALTH,BASE_HP)
+	end
 	if r.awaitCar and (s.dead or s.seat==255) then
 		r.awaitCar=nil
 		call('setCharVisible',h,true)
 		call('setCharCollision',h,true)
 	end
 	if s.dead then
+		r.carAct,r.seatWait,r.exitTryAt=nil,nil,nil
 		if not r.deadDone then
 			r.deadDone = true
 			r.jetpack, r.duck, r.inCar = nil, nil, nil
@@ -3751,8 +4129,9 @@ local function driveCopyPed(r, a, b, k, over)
 		local who = hitFrom(ptr)
 		local weapon = mem.i32(ptr + mem.P_HIT_WEAPON)
 		local part = mem.i32(ptr + mem.P_HIT_PART)
-		local targetAfk = r.id and r.id < P.FIRST_WORLD_ID and players[r.id] and players[r.id].afk
-		if who and weapon ~= proj.EXPLOSION and not targetAfk then
+		local targetAfk = r.id and r.id < P.FIRST_WORLD_ID and players[r.id] and players[r.id].paused
+		if who and weapon ~= proj.EXPLOSION and not targetAfk
+			and not (who==myId and weapon==0 and r.vaBlock and clock()<r.vaBlock) then
 			local dmg = BASE_HP - hp
 			if isPlayerCopy(ptr) then
 				if who >= P.FIRST_WORLD_ID then
@@ -3849,16 +4228,26 @@ local function driveCopyPed(r, a, b, k, over)
 			end
 		end
 	end
-	weapons.dress(r, h, ptr, s.w, s.ammo, s.gear)
+	-- Never overwrite a real companion's inventory with a renderer's
+	-- 16-bit ammo count (native NPC slots can contain 99999).
+	if not r.nativeAI then weapons.dress(r, h, ptr, s.w, s.ammo, s.gear) end
 	if s.motion > 0 and s.motion ~= mem.i32(ptr + mem.P_MOTION) and groupReady(s.motion) then
 		mem.wi32(ptr + mem.P_MOTION, s.motion)
 	end
 	if r.carAct then
 		local nowA = clock()
 		local curCar = mem.pedInCar(ptr)
-		if ((r.carAct == 1 or r.carAct == 2) and curCar ~= 0)
-			or (r.carAct == 3 and curCar == 0)
-			or nowA >= (r.carActUntil or 0) then
+		local done=(r.carAct~=3 and curCar~=0) or (r.carAct==3 and curCar==0)
+		if done or nowA >= (r.carActUntil or 0) then
+			if done then
+				-- The native task can finish before the interpolation clock
+				-- reaches the changed seat. Don't replay the previous seat.
+				r.seatWait={car=r.carActCar,exit=r.carAct==3,untilAt=nowA+1000}
+				r.inCar=curCar~=0
+				r.exitTryAt=nil
+			elseif r.carAct==3 then
+				r.exitTryAt=nowA
+			end
 			r.carAct, r.carActCar, r.carActUntil = nil, nil, nil
 			mem.physFlag(ptr, mem.PF_DONT_APPLY_SPEED, true)
 			r.animA, r.animB = nil, nil
@@ -3871,13 +4260,33 @@ local function driveCopyPed(r, a, b, k, over)
 			return
 		end
 	end
-	if s.car ~= 0 or s.seat<9 then
+	if r.seatWait then
+		local t=r.seatWait
+		if clock()<t.untilAt and ((t.exit and s.car==t.car) or (not t.exit and s.car==0 and not r.unseat)) then
+			r.seatBusy=true
+			return
+		end
+		r.seatWait=nil
+	end
+	local forced = r.unseat and r.unseat==s.car and clock()<r.unseatUntil
+	if r.unseat and not forced then r.unseat,r.unseatUntil=nil,nil end
+	if not forced and (s.car ~= 0 or s.seat<9) then
+		r.track = nil
 		if s.car~=0 and seatInto(r, s) then
+			r.exitTryAt=nil
 			if r.awaitCar then
 				r.awaitCar=nil
 				call('setCharVisible',h,true)
 			end
 			r.inCar = true
+			if paused then
+				proj.holdPose(r,ptr,clock())
+				if r.blip then
+					local x,y,z=mem.pos(ptr)
+					if x then r.blip=group.moveBlip(r.blip,x,y,z,r.blipCol,r.blipSize or 1) end
+				end
+				return
+			end
 			copyDriveBy(r, ptr, s)
 			-- Replay in-car enter/exit/door animations (CAR_open, CAR_getin, CAR_getout,
 			-- CAR_closedoor) whenever the ped isn't leaning out in drive-by.
@@ -3904,12 +4313,43 @@ local function driveCopyPed(r, a, b, k, over)
 			end
 			return
 		end
-		-- A brief interval between stream boundaries must not create
-		-- an invisible obstacle for the arriving vehicle.
+		-- A present but occupied seat is not a missing car. Keep the
+		-- losing player visible beside it until the server decision arrives.
+		local vehicle=ents[s.car]
+		if vehicle and vehicle.kind==P.VEH and vehicle.ptr and valid(vehicle) and s.seat<=8 then
+			if r.awaitCar then
+				call('setCharVisible',h,true)
+				call('setCharCollision',h,true)
+				r.awaitCar=nil
+			end
+			if mem.pedInCar(ptr)==0 then
+				local m=mem.matrix(vehicle.ptr)
+				if m then
+					local side=s.seat%2==0 and -1.65 or 1.65
+					mem.setPos(ptr,m[12]+side*m[0],m[13]+side*m[1],m[14]+0.45)
+					mem.syncRW(ptr)
+				end
+			end
+			r.seatBusy=true
+			return
+		end
+		-- Player state is global, vehicle state is local. Leaving the last
+		-- pedestrian position on screen gives a phantom target after a long
+		-- pause, a distant respawn or a tow beyond the stream boundary.
 		if not r.awaitCar then
 			r.awaitCar=true
+			if mem.pedInCar(ptr)~=0 then
+				pcall(seats.endDriveBy,ptr)
+				call('warpCharFromCarToCoord',h,s.x,s.y,s.z)
+				r.inCar=nil
+			end
 			call('setCharVisible',h,false)
-			if mem.pedInCar(ptr)==0 then call('setCharCollision',h,false) end
+			call('setCharCollision',h,false)
+		end
+		if mem.pedInCar(ptr)==0 then
+			mem.setPos(ptr,s.x,s.y,s.z)
+			mem.setVel(ptr,0,0,0)
+			mem.syncRW(ptr)
 		end
 		if r.blip then r.blip = group.moveBlip(r.blip,s.x,s.y,s.z,r.blipCol,r.blipSize or 1) end
 		return
@@ -3921,6 +4361,7 @@ local function driveCopyPed(r, a, b, k, over)
 			local ch = mem.handleOf(mem.VEH_POOL, mem.VEH_SIZE, curCar)
 			if ch then
 				r.exitTryAt = clock() + 1800
+				rides.task(byPtr[curCar],r,mem.seatOf(curCar,ptr))
 				pcall(seats.endDriveBy, ptr)
 				mem.physFlag(ptr, mem.PF_DONT_APPLY_SPEED, false)
 				call('taskLeaveCar', h, ch)
@@ -3934,7 +4375,8 @@ local function driveCopyPed(r, a, b, k, over)
 		mem.physFlag(ptr, mem.PF_DONT_APPLY_SPEED, true)
 		if curCar ~= 0 then
 			pcall(seats.endDriveBy, ptr)
-			call('warpCharFromCarToCoord', h, s.x, s.y, s.z - 1)
+			call('clearCharTasksImmediately', h)
+			call('warpCharFromCarToCoord', h, s.x, s.y, s.z)
 		end
 		r.animA, r.animB = nil, nil
 		return
@@ -3950,6 +4392,11 @@ local function driveCopyPed(r, a, b, k, over)
 	mem.syncRW(ptr)
 	if r.blip then r.blip = group.moveBlip(r.blip, x, y, z, r.blipCol, r.blipSize or 1) end
 	local nowC = clock()
+	if paused then
+		mem.setVel(ptr,0,0,0)
+		proj.holdPose(r,ptr,nowC)
+		return
+	end
 	if s.duck then r.duckUntil = nowC + 180 end
 	local wantDuck = s.duck or (r.duckUntil and nowC < r.duckUntil)
 	local pitch = lerp(a.pitch or 0, b.pitch or 0, k)
@@ -4045,7 +4492,8 @@ local function carDamager(car, x, y)
 end
 
 -- Pure transform update for a vehicle copy; safe to run from onD3DPresent.
-local function poseCopyVeh(ptr, a, b, k, over)
+local function poseCopyVeh(r, a, b, k, over)
+	local ptr = r.ptr
 	local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
 	if dx * dx + dy * dy + dz * dz > 40 * 40 then
 		mem.setInterpBasis(ptr, b, b, 1)
@@ -4055,9 +4503,11 @@ local function poseCopyVeh(ptr, a, b, k, over)
 		mem.syncRW(ptr)
 		return
 	end
-	local x, y, z = interpPos(a, b, k, over)
-	if over > 0 then
-		local f = (over * (1 - over / (2 * MAX_EXTRAP))) / 20
+	local x, y, z, ra, rb, rk = motion.position(r,a,b,k,over)
+	if ra then
+		mem.setInterpBasis(ptr, ra, rb, rk)
+	elseif over > 0 then
+		local f = motion.advance(over)
 		mem.setExtrapBasis(ptr, b, f)
 	else
 		mem.setInterpBasis(ptr, a, b, k)
@@ -4070,6 +4520,7 @@ local function poseCopyVeh(ptr, a, b, k, over)
 end
 
 function W.applyRide(r, a, b, k, over)
+	if r.loan then rides.follow(r) end
 	local ptr, h = r.ptr, r.handle
 	local s = (k >= 0.5) and b or a
 	local hp = mem.f32(ptr + mem.V_HEALTH)
@@ -4081,7 +4532,7 @@ function W.applyRide(r, a, b, k, over)
 		mem.wf32(ptr + mem.V_HEALTH, s.hp)
 		r.hpSet = s.hp
 	end
-	poseCopyVeh(ptr, a, b, k, over)
+	poseCopyVeh(r, a, b, k, over)
 	if s.light ~= nil then mem.wf32(ptr + mem.PH_LIGHT, s.light) end
 	local wantArea = s.area or 0
 	if not r.exploded and s.blip and s.blip > 0 then
@@ -4125,20 +4576,25 @@ function W.applyRide(r, a, b, k, over)
 		call('changeCarColour', h, s.c1, s.c2)
 	end
 	local engine = bit.band(s.flags, 1) ~= 0
-	if r.engine ~= engine then
-		r.engine = engine
-		call('switchCarEngine', h, engine)
+	-- The native enter/exit task can start or stop an engine locally.
+	-- Correct it even if the authoritative value itself did not change.
+	if mem.u32(ptr+mem.V_DRIVER)~=mem.playerPed() and not r.exploded then
+		local now=clock()
+		if r.engine~=engine or now>=(r.engineCheck or 0) then
+			r.engine,r.engineCheck=engine,now+250
+			if (bit.band(mem.u8(ptr+mem.V_FLAGS),0x10)~=0)~=engine then
+				call('switchCarEngine',h,engine)
+			end
+		end
 	end
 	if engine and not r.exploded then
-		-- Enable CAEVehicleAudioEntity (CVehicle+0x138, m_bEnabled +0xA4 = +0x1DC)
-		-- and leave CEntity::m_nStatus STATUS_ABANDONED (4 -> STATUS_PHYSICS 3 at +0x36)
-		-- so copy helicopters and vehicles play their real 3D rotor & engine audio.
-		if mem.u8(ptr + 0x1DC) == 0 then mem.w8(ptr + 0x1DC, 1) end
+		-- Leave audio initialisation to GTA. A moving car needs physics
+		-- status so its sound follows the simulated speed.
 		local stByte = mem.u8(ptr + 0x36)
-		if bit.rshift(stByte, 3) == 4 then
+		if bit.rshift(stByte, 3) == 4 and mem.u32(ptr+mem.V_DRIVER)~=0 then
 			mem.w8(ptr + 0x36, bit.bor(bit.band(stByte, 7), 24))
 		end
-		if mem.u32(ptr + mem.V_CLASS) == 3 then call('setHeliBladesFullSpeed', h) end
+		-- The rotor is updated with the other class-specific controls below.
 	end
 	local lights = bit.band(s.flags, 2) ~= 0
 	if r.lights ~= lights then
@@ -4173,24 +4629,6 @@ function W.applyRide(r, a, b, k, over)
 	if bit.band(s.flags, 16) ~= 0 then
 		mem.w8(ptr + mem.V_HORN, 1)
 	end
-	local vc = mem.u32(ptr + mem.V_CLASS)
-	if (vc == 0 or vc == 1 or vc == 2) and (a.doorAng or b.doorAng) then
-		local da, db = a.doorAng, b.doorAng
-		for i = 0, 5 do
-			local va = da and da[i + 1] or 0
-			local vb = db and db[i + 1] or 0
-			local ratio = lerp(va, vb, k)
-			local dptr = ptr + 0x5B8 + i * 0x18
-			local curOpen = mem.f32(dptr)
-			if curOpen == curOpen and math.abs(curOpen) > 0.01 then
-				local curR = mem.f32(dptr + 0x0C) / curOpen
-				if math.abs(curR - ratio) > 0.015 or (ratio == 0 and curR > 0.01) then
-					pcall(proj.openDoor, dptr, ratio)
-					pcall(proj.updateDoor, ptr, i, 0)
-				end
-			end
-		end
-	end
 	local vclass = mem.u32(ptr + mem.V_CLASS)
 	if s.doors then
 		if vclass == 0 or vclass == 1 or vclass == 2 then
@@ -4199,10 +4637,12 @@ function W.applyRide(r, a, b, k, over)
 		end
 	elseif r.hadDmg then
 		r.hadDmg = nil
-		call('fixCar', h)
-		mem.wf32(ptr + mem.V_HEALTH, s.hp)
-		r.hpSet = s.hp
-		r.wheels = 0
+		-- An intact panel or latched door must not repair tyres or reset fire.
+		W.applyCarDamage(ptr,h,proj.undamaged)
+	end
+	if vclass<=2 and (a.doorAng or b.doorAng) then
+		rides.applyChecks(ptr,s.checks)
+		proj.applyDoorMotion(r,a,b,k)
 	end
 	if a.th ~= nil and b.th ~= nil then
 		mem.wf32(ptr + mem.V_TURRET_H, lerpAngle(a.th, b.th, k))
@@ -4267,7 +4707,33 @@ function W.applyRide(r, a, b, k, over)
 	syncCarBytes(r, ptr, s)
 end
 
-local function driveCopyObj(r, a, b, k)
+-- A bag, turret or mission prop can be visible but non-solid. Preserve the
+-- source flags even when the native attach/detach opcodes change them.
+function proj.objectFlags(ptr,h,s)
+	local desired=s.flags or (s.to~=0 and 0x80 or 0x81)
+	local addr=ptr+mem.E_FLAGS
+	local flags=mem.u8(addr)
+	if bit.band(flags,1)~=bit.band(desired,1) then
+		call('setObjectCollision',h,bit.band(desired,1)~=0)
+		flags=mem.u8(addr)
+	end
+	if bit.band(flags,0x80)~=bit.band(desired,0x80) then
+		mem.w8(addr,bit.bor(bit.band(flags,0x7f),bit.band(desired,0x80)))
+	end
+	if s.scale and math.abs(mem.f32(ptr+0x15c)-s.scale)>0.0006 then
+		call('setObjectScale',h,s.scale)
+	end
+end
+
+function proj.detachProp(r)
+	-- 0682 takes release impulse, not the position in the world.
+	if mem.u32(r.ptr+mem.PH_ATTACHED)~=0 then call('detachObject',r.handle,0,0,0,false) end
+	mem.setVel(r.ptr,0,0,0)
+	mem.setTurn(r.ptr,0,0,0)
+	r.stuckTo,r.attachment,r.track=nil,nil,nil
+end
+
+local function driveCopyObj(r, a, b, k, over)
 	local ptr, h = r.ptr, r.handle
 	local s = (k >= 0.5) and b or a
 	local wantArea = s.area or 0
@@ -4280,31 +4746,37 @@ local function driveCopyObj(r, a, b, k)
 		local th = tr and tr.handle
 		if tr and tr.mine and tr.key == 0 then th = PLAYER_PED end
 		local ready = tr and th and ((tr.mine and tr.key == 0) or ((tr.made or tr.mine) and valid(tr)))
-		if ready then
-			if r.stuckTo ~= s.to or mem.u32(ptr + mem.PH_ATTACHED) == 0 then
-				if r.stuckTo and r.stuckTo ~= s.to then
-					call('detachObject', h, s.x, s.y, s.z, false)
-				end
+		if ready and (tr.kind==P.VEH or tr.kind==P.PED) then
+			local old = r.attachment
+			if r.stuckTo ~= s.to or not old or old.ox~=s.ox or old.oy~=s.oy or old.oz~=s.oz
+				or old.ax~=s.ax or old.ay~=s.ay or old.az~=s.az or mem.u32(ptr + mem.PH_ATTACHED) ~= tr.ptr then
+				if r.stuckTo then proj.detachProp(r) end
+				proj.objectFlags(ptr,h,s)
 				if tr.kind == P.VEH then
 					call('attachObjectToCar', h, th, s.ox, s.oy, s.oz, math.deg(s.ax), math.deg(s.ay), math.deg(s.az))
 				else
 					call('attachObjectToChar', h, th, s.ox, s.oy, s.oz, math.deg(s.ax), math.deg(s.ay), math.deg(s.az))
 				end
-				r.stuckTo = s.to
+				if mem.u32(ptr+mem.PH_ATTACHED)==tr.ptr then
+					r.stuckTo,r.attachment,r.track=s.to,s,nil
+				end
 			end
-			return
+			proj.objectFlags(ptr,h,s)
+			if r.stuckTo then return end
 		end
-	elseif r.stuckTo then
-		call('detachObject', h, s.x, s.y, s.z, false)
-		r.stuckTo = nil
 	end
+	if r.stuckTo then
+		proj.detachProp(r)
+		call('setObjectCoordinates',h,s.x,s.y,s.z)
+	end
+	proj.objectFlags(ptr,h,s)
 	local dx, dy, dz = b.x - a.x, b.y - a.y, b.z - a.z
 	if dx * dx + dy * dy + dz * dz > 40 * 40 then
 		mem.setInterpBasis(ptr, b, b, 1)
 		mem.setPos(ptr, b.x, b.y, b.z)
 	else
 		mem.setInterpBasis(ptr, a, b, k)
-		mem.setPos(ptr, lerp(a.x, b.x, k), lerp(a.y, b.y, k), lerp(a.z, b.z, k))
+		mem.setPos(ptr, motion.position(r,a,b,k,over))
 	end
 	mem.syncRW(ptr)
 end
@@ -4332,6 +4804,7 @@ local function driveCopyPickup(r, now)
 end
 
 local function driveCopies(now)
+	proj.camera()
 	local srvNow = W.serverNow()
 	local made, budget = 0, 6
 	for _, r in pairs(ents) do
@@ -4341,7 +4814,10 @@ local function driveCopies(now)
 				if r.ptr and valid(r) then mem.physFlag(r.ptr, mem.PF_DONT_APPLY_SPEED, true) end
 			end
 			if r.made and not alive(r) then
-				if r.kind == P.PICKUP then r.taken = true end
+				if r.kind == P.PICKUP then
+					if not r.twinPeer or r.twinPeer.taken then r.taken = true end
+					r.twinPeer=nil
+				end
 				dropLocal(r)
 			end
 			if not r.made and not r.taken and not deadAt and budget > 0 and (not r.retryAt or now >= r.retryAt) then
@@ -4359,14 +4835,15 @@ local function driveCopies(now)
 			if r.made then made = made + 1 end
 			if r.made and r.ptr and not r.twin and not r.claiming then
 				W.stage, W.stageRec = 'drive', r
-				local a, b, k, over = sampleAt(r.samples, proj.poseTime(r, srvNow))
+				local a, b, k, over = motion.sample(r.samples, motion.time(r, srvNow, pingMs))
 				local ok, err
 				if r.kind == P.PED then
 					ok, err = pcall(driveCopyPed, r, a, b, k, over)
+					if ok and r.made and r.ptr and valid(r) then proj.clip(r) end
 				elseif r.kind == P.VEH then
 					ok, err = pcall(W.applyRide, r, a, b, k, over)
 				elseif r.kind == P.OBJECT then
-					ok, err = pcall(driveCopyObj, r, a, b, k)
+					ok, err = pcall(driveCopyObj, r, a, b, k, over)
 				else
 					ok, err = pcall(driveCopyPickup, r, now)
 				end
@@ -4387,11 +4864,11 @@ function W.beforePresent()
 	if not W.live or deadAt or mem.playerPed() == 0 then return end
 	local srvNow = W.serverNow()
 	for _, r in pairs(ents) do
-		if r.copy and r.made and r.ptr and r.samples and #r.samples > 0 and not r.inCar and not r.awaitCar and not r.deadDone and not r.claiming and not r.twin and not r.carAct and valid(r) then
+		if r.copy and r.made and r.ptr and r.samples and #r.samples > 0 and not r.inCar and not r.awaitCar and not r.seatBusy and not r.deadDone and not r.claiming and not r.twin and not r.carAct and valid(r) then
 			if r.kind == P.PED or (r.kind == P.VEH and not r.exploded) or (r.kind == P.OBJECT and not r.stuckTo) then
-				local a, b, k, over = sampleAt(r.samples, proj.poseTime(r, srvNow))
+				local a, b, k, over = motion.sample(r.samples, motion.time(r, srvNow, pingMs))
 				if r.kind == P.VEH then
-					poseCopyVeh(r.ptr, a, b, k, over)
+					poseCopyVeh(r, a, b, k, over)
 				elseif r.kind == P.PED then
 					local x, y, z, heading = proj.copyPedPose(r, a, b, k, over, ((k >= 0.5) and b or a).area or 0)
 					mem.setPos(r.ptr, x, y, z)
@@ -4405,7 +4882,7 @@ function W.beforePresent()
 						mem.setPos(r.ptr, b.x, b.y, b.z)
 					else
 						mem.setInterpBasis(r.ptr, a, b, k)
-						mem.setPos(r.ptr, lerp(a.x, b.x, k), lerp(a.y, b.y, k), lerp(a.z, b.z, k))
+						mem.setPos(r.ptr, motion.position(r,a,b,k,over))
 					end
 					mem.syncRW(r.ptr)
 				end
@@ -4456,16 +4933,6 @@ local function clearCopies(pp)
 end
 
 local npcDmg = {scale = 0.45, cap = 0.16, pp = 0, hp = nil, ar = nil, shieldUntil = 0, shieldOn = false, wasDead = false, lastRemoteAt = 0, lastLocalAt = 0}
-
-local function isLocalInfected(pp)
-	local base = mem.scmBase()
-	if base == 0 or pp == 0 then return false end
-	if mem.i32(base + 49192) ~= 1 and mem.i32(base + 49188) ~= 1 then return false end
-	for sl = 2, 6 do
-		if mem.i32(pp + mem.P_WEAPONS + sl * mem.WEAPON_SIZE) > 0 then return false end
-	end
-	return true
-end
 
 function W.grantSpawnShield(ms)
 	local t = (clock and clock() or 0) + (ms or 3000)
@@ -4609,20 +5076,55 @@ function proj.advanceLaunch(now)
 	elseif t.tank then
 		speed, lift = 20, 30
 	end
+	if t.tank then
+		local x,y,z=mem.pos(t.ptr)
+		if x and not truthy(call('isLineOfSightClear',x,y,z,x,y,z+12,true,false,false,true,false)) then lift=3 end
+	end
 	call('setCharVelocity', PLAYER_PED, t.x * speed, t.y * speed, lift)
 end
 
 function W.onHit(rd)
 	local target, attacker, weapon = rd:u32(), rd:u32(), rd:u8()
 	local damage = rd:u16() / 10
-	local piece = rd:u8()
-	rd:u8()
+	local piece,action=rd:u8(),rd:u8()
 	if rd.bad or not W.live then return end
 	local r = ents[target]
-	if not r or not r.mine or not r.ptr then return end
+	if not r or not r.mine or not r.ptr or not valid(r) then return end
+	if action==1 then
+		rd:u16()
+		local hp,armour,model=rd:f32(),rd:u8(),rd:u16()
+		if rd.bad or r.key==0 or mem.model(r.ptr)~=model or not (hp>=0 and hp<=100000) then return end
+		-- One authoritative result, never replay the same delayed bullet twice.
+		if r.kind==P.PED then
+			mem.wf32(r.ptr+mem.P_ARMOUR,math.min(armour,mem.f32(r.ptr+mem.P_ARMOUR)))
+			if hp<mem.f32(r.ptr+mem.P_HEALTH) then call('setCharHealth',r.handle,hp) end
+			if hp>0 then
+				pcall(camp.onHit,r.ptr,attacker,clock())
+				aggro.hit(r,ents[attacker],clock())
+			end
+		elseif r.kind==P.VEH and hp<mem.f32(r.ptr+mem.V_HEALTH) then
+			mem.wf32(r.ptr+mem.V_HEALTH,hp)
+			if hp<=0 then call('explodeCar',r.handle) end
+		end
+		r.last,r.sentAt=nil,0
+		return
+	end
 	if r.key == 0 and (npcDmg.god or clock() < npcDmg.shieldUntil) then return end
 	local ar = ents[attacker]
+	if r.key==0 and attacker>=P.FIRST_WORLD_ID and weapon<=15
+		and (not ar or not ar.made or not ar.copy or ar.awaitCar or not valid(ar)) then return end
 	local by = (ar and ar.ptr) or 0
+	if action>=2 then
+		if not proj.versus or not ar or not ar.copy or not ar.made or not valid(ar)
+			or r.kind~=P.PED or not players[attacker] or players[attacker].paused then return end
+		if r.key==0 then
+			if mem.infected(mem.scmBase()) or action==3 then return end
+			damage=proj.specialImpact(action-1,ar,r.ptr,mem.scmBase()) or damage
+			if damage<=0 then return end
+		else
+			versus.react(r,ar,action,call)
+		end
+	end
 	if attacker ~= 0 and (r.key == 0 or r.ptr == mem.pedInCar(mem.playerPed())) then
 		lastHit.id, lastHit.weapon, lastHit.at = attacker, weapon, clock()
 	end
@@ -4635,13 +5137,13 @@ function W.onHit(rd)
 		local remoteNpcOnMe = (r.key == 0 and attacker >= P.FIRST_WORLD_ID)
 		if remoteNpcOnMe then
 			local nowH = clock()
-			-- In versus/mutation: ignore friendly zombie hits on an infected player
+			-- In Versus ignore friendly zombie hits on an infected player
 			-- and friendly human-squad hits on a human player.
 			local base = mem.scmBase()
-			if base ~= 0 and (mem.i32(base + 49192) == 1 or mem.i32(base + 49188) == 1) and ar then
+			if mem.versus(base) and ar then
 				local attZmb = (ar.ptr and ar.ptr ~= 0 and mem.u32(ar.ptr + mem.P_TYPE) == 23)
 					or (ar.spawn and #ar.spawn >= 5 and ar.spawn:byte(5) > 0)
-				local localInf = isLocalInfected(r.ptr)
+				local localInf = mem.infected(base)
 				if (localInf and attZmb) or (not localInf and not attZmb and ar.ptr and ar.ptr ~= 0 and mem.u32(ar.ptr + mem.P_TYPE) == 26) then
 					return
 				end
@@ -4669,13 +5171,14 @@ function W.onHit(rd)
 		end
 		if r.key ~= 0 then
 			pcall(camp.onHit, r.ptr, attacker, clock())
+			aggro.hit(r,ar,clock())
 		end
 		local before = mem.f32(r.ptr + mem.P_HEALTH) + mem.f32(r.ptr + mem.P_ARMOUR)
 		local lethal = r.key == 0 and damage >= before - 0.5
 		if lethal then
-			-- Clear all remote copies BEFORE killing the local player so ZA's
-			-- restart/pool clear never crashes on a dangling copy/backpack/task.
-			pcall(clearCopies, r.ptr)
+			-- A full native restart destroys the pool. Arena lives retain
+			-- the pool and all ongoing tasks, even after a lethal remote hit.
+			if not W.arenaLife() then pcall(clearCopies, r.ptr) end
 			mem.wf32(r.ptr + mem.P_ARMOUR, 0)
 			call('setCharHealth', PLAYER_PED, 0)
 			return
@@ -4733,12 +5236,15 @@ end
 -- Someone picked up our loot. It is gone here too and nobody gets it twice.
 function W.onTake(rd)
 	local id, key = rd:u32(), rd:u32()
+	if rd.bad then return end
 	local r = mine[key]
-	if r and r.kind == P.PICKUP then
+	if not r or r.kind~=P.PICKUP or (id~=0 and r.id~=id) or (id==0 and not r.pending) then return end
+	if r.ptr and r.handle and mem.u16(r.ptr+0x1A)==math.floor(r.handle/65536)%65536 then
 		call('removePickup', r.handle)
-		mine[key] = nil
-		if ents[id] == r then ents[id] = nil end
 	end
+	if byPtr[r.ptr]==r then byPtr[r.ptr]=nil end
+	mine[key]=nil
+	if r.id and ents[r.id]==r then ents[r.id]=nil end
 end
 
 -- per frame -------------------------------------------------------------------
@@ -4751,7 +5257,7 @@ local function claimSeat(now)
 	local car = mem.pedInCar(pp)
 	if car == 0 or mem.u32(car + mem.V_DRIVER) ~= pp then return end
 	local r = byPtr[car]
-	if not r or not r.copy or not r.id then return end
+	if not r or not r.copy or not r.id or rides.blocked(r) then return end
 	if not r.claiming then
 		r.claiming = now
 		mem.physFlag(car, mem.PF_DONT_APPLY_SPEED, false)
@@ -4804,7 +5310,7 @@ function proj.scriptedImpacts(now)
 					if not r.attackSent and pr and (sp ~= 4 or swing.time >= 0.175) then
 						r.attackSent = true
 						local p = players[pr.id]
-						if p and not p.afk and pr.copy and pr.made and not pr.deadDone and valid(pr)
+						if p and not p.paused and pr.copy and pr.made and not pr.deadDone and valid(pr)
 							and mem.i32(r.attackSlot + 0x54) == pr.handle and mem.i32(r.attackSlot + 0xFC) == 0
 							and mem.pedInCar(pr.ptr) == 0 and mem.u8(pr.ptr + mem.E_AREA) == mem.u8(ptr + mem.E_AREA)
 							and now - (r.impactAt or -1e9) >= 650 then
@@ -4833,6 +5339,7 @@ local function watchDeath(now)
 	if not dead then livedAt = livedAt or now end
 	if dead and not deadAt and livedAt and now - livedAt > 3000 then
 		deadAt = now
+		if proj.versus then versus.stop(byPtr[pp]) end
   esc.sent,esc.cancelled=false,true
   local by = mem.u32(pp + mem.P_HIT_BY)
 		local br = by ~= 0 and byPtr[by]
@@ -4859,7 +5366,7 @@ local function watchDeath(now)
 		syncStart()
 		pushSync(myId, state)
 		syncFlush()
-		pcall(clearCopies, pp)
+		if not W.arenaLife() then pcall(clearCopies, pp) end
 	elseif not dead and deadAt then
 		deadAt, livedAt = nil, now
 		lastHit.id, lastHit.weapon, lastHit.at = 0, 0, -1e9
@@ -5010,10 +5517,6 @@ function W.watchEscape()
 	end
 end
 
--- Zone host: when a live outdoor player with a lower id is nearby, suppress
--- this game's street spawners via ZA's $55908 flag so both games don't spawn
--- 2x zombies/cars/squads on top of each other. Hysteresis 280m / 330m matches
--- the 300m stream radius so guests stop spawning before players meet.
 local function watchArea()
 	local cur = mem.u8(zh.CURR_AREA)
 	if zh.lastArea == cur then return end
@@ -5061,47 +5564,6 @@ end
 
 local function updateZoneHost()
 	watchArea()
-	if mem.u8(zh.CURR_AREA) ~= 0 then
-		zh.guest = false
-		stats.zoneHost = true
-		return
-	end
-	if myId == 0 then
-		if zh.guest then
-			zh.guest = false
-			mem.wi32(mem.scmBase() + zh.IN_INT, 0)
-		end
-		stats.zoneHost = true
-		return
-	end
-	local pp = mem.playerPed()
-	if pp == 0 then return end
-	local mx, my = mem.pos(pp)
-	local baseR = math.max(150, (W.stream or 250) - 20)
-	local r = zh.guest and (baseR + 40) or baseR
-	local r2 = r * r
-	local hasLower = false
-	for id, p in pairs(players) do
-		if id < myId and not (p and p.afk) then
-			local e = ents[id]
-			local s = e and e.samples and e.samples[#e.samples]
-			if e and e.lx and not (s and s.dead) and ((s and s.area) or 0) == 0 then
-				local dx, dy = e.lx - mx, e.ly - my
-				if dx * dx + dy * dy <= r2 then
-					hasLower = true
-					break
-				end
-			end
-		end
-	end
-	if hasLower then
-		zh.guest = true
-		mem.wi32(mem.scmBase() + zh.IN_INT, 1)
-	elseif zh.guest then
-		zh.guest = false
-		mem.wi32(mem.scmBase() + zh.IN_INT, 0)
-	end
-	stats.zoneHost = not zh.guest
 end
 
 function W.dead() return deadAt ~= nil end
@@ -5161,7 +5623,7 @@ function proj.hunterOwner(r, now)
 	if not pr then r.pin=nil; return end
 	local player = players[pr.id]
 	local last = pr.samples and pr.samples[#pr.samples]
-	local ok = player and not player.afk and pr.copy and pr.made and not pr.deadDone
+	local ok = player and not player.paused and pr.copy and pr.made and not pr.deadDone and not (last and last.infected)
 		and ents[pr.id] == pr and valid(pr) and last and not last.dead
 		and W.serverNow()-last.t < 1000 and mem.f32(r.ptr + mem.P_HEALTH)>0
 		and not call('isCharInWater',pr.handle)
@@ -5199,10 +5661,12 @@ function proj.hunters(now)
 		return
 	end
 	for id,r in pairs(ents) do
-		if r.copy and r.kind==P.PED and r.spawn and r.spawn:byte(5)==2 and r.made and not r.deadDone then
+		if r.copy and r.kind==P.PED and r.spawn and r.made and not r.deadDone and r.samples then
 			local s = r.samples[#r.samples]
-			if s and not s.dead and s.pin==myId and W.serverNow()-s.t<1000 and valid(r)
-				and proj.pinClose(r.ptr,pp,1.2) then
+			local peerHunter=proj.versus and players[r.id] and r.model==16989 and s and s.infected
+			if (r.spawn:byte(5)==2 or peerHunter) and s and not s.dead and s.hp>0 and s.pin==myId
+				and not (players[r.owner] and players[r.owner].paused) and not mem.infected(mem.scmBase())
+				and W.serverNow()-s.t<1000 and valid(r) and proj.pinClose(r.ptr,pp,peerHunter and 1.65 or 1.2) then
 				active = r
 				if r==proj.pinned then break end
 			end
@@ -5249,12 +5713,95 @@ function proj.hunters(now)
 	end
 end
 
+-- The SA car park (base 11) places all twenty common infected on a
+-- single square centred 20 cm from the default camera. Spread the native
+-- slots across the garage lanes. Keep the original height and collision
+-- checks. Do not edit the arrays on any other base or custom map.
+function proj.holdEntrances()
+	local b=mem.scmBase()
+	if b==0 or mem.i32(b+0xC6B8)~=1 or mem.i32(b+0xCDAC)~=11 or mem.i32(b+0xD728)~=1 then return end
+	local x,y,z=mem.f32(b+0x352C),mem.f32(b+0x3580),mem.f32(b+0x35D4)
+	if math.abs(x-2500.554)>0.05 or math.abs(y-2377.0344)>0.05 or math.abs(z-4.2179)>0.05 then return end
+	local ground=call('getGroundZFor3dCoord',x,y,z+1)
+	if not ground or math.abs(ground-z)>1.65 then return end
+	local n=0
+	for _,dx in ipairs({-4,2,9,15}) do
+		for _,dy in ipairs({-15,15,-9,9}) do
+			local px,py=x+dx,y+dy
+			local gz=call('getGroundZFor3dCoord',px,py,z+1)
+			if gz and math.abs(gz-ground)<0.3
+				and truthy(call('isLineOfSightClear',px-0.8,py,z,px+0.8,py,z,true,true,false,true,false))
+				and truthy(call('isLineOfSightClear',px,py-0.8,z,px,py+0.8,z,true,true,false,true,false))
+				and truthy(call('isLineOfSightClear',px,py,gz+0.25,px,py,gz+2,true,true,false,true,false)) then
+				mem.wf32(b+0x352C+4*n,px)
+				mem.wf32(b+0x3580+4*n,py)
+				mem.wf32(b+0x35D4+4*n,z+gz-ground)
+				n=n+1
+			end
+		end
+	end
+	if n>0 then mem.wi32(b+0xD728,n) end
+end
+
+-- Hold uses a single exact coordinate for the entire team. While the
+-- initial fade is still up, use an adjacent flat space if it is occupied.
+-- Do not offset saved positions or move anyone during normal gameplay.
+function proj.spaceAtSpawn()
+	if not proj.mode:match('^hold') then W.arriving=false; return end
+	if W.live then W.arriving=false end
+	local pp=mem.playerPed()
+	if pp==0 or mem.pedInCar(pp)~=0 then return end
+	local x,y,z=mem.pos(pp)
+	local function free(px,py,rad)
+		for _,r in pairs(ents) do
+			if r.copy and r.kind==P.PED and r.lx and math.abs(r.lz-z)<1.9
+				and (r.lx-px)^2+(r.ly-py)^2<rad*rad then
+				local s=r.samples[#r.samples]
+				if s and not s.dead then return false end
+			end
+		end
+		return true
+	end
+	if free(x,y,1.35) then return end
+	local ground=call('getGroundZFor3dCoord',x,y,z+1)
+	if not ground or math.abs(z-ground)>1.65 then return end
+	for i=0,23 do
+		local radius=i<8 and 2.45 or 4.1
+		local a=mem.heading(pp)+(myId%2)*math.pi+(i+math.floor(myId/3))*math.pi/(i<8 and 4 or 8)
+		local px,py=x+radius*math.cos(a),y+radius*math.sin(a)
+		local gz=call('getGroundZFor3dCoord',px,py,z+1)
+		if gz and math.abs(gz-ground)<0.3 and free(px,py,1.45)
+			and truthy(call('isLineOfSightClear',x,y,z,px,py,z,true,true,false,true,false))
+			and truthy(call('isLineOfSightClear',px,py,gz+0.25,px,py,gz+2,true,true,true,true,false)) then
+			mem.setPos(pp,px,py,z+gz-ground)
+			W.arriving=false
+			return
+		end
+	end
+end
+
 function W.frame(now)
 	-- Publish death before pool scans can queue a reliable DEL for the
 	-- owner's still-live actors. Never respawn copies in the dying pool.
 	W.stage = 'death'
 	pcall(watchDeath, now)
-	if deadAt then return end
+	if deadAt then
+		-- A lost arena life does not recreate GTA's pools. Continue the
+		-- native wave while the player is waiting to regain control.
+		if W.arenaLife() then
+			remotePositions(remotes)
+			if pcall(scan,now) then
+				pcall(scanSpecials,now)
+				pcall(sendOwned,now)
+			end
+			pcall(driveCopies,now)
+		end
+		return
+	end
+	if W.arriving then
+		if proj.mode:match('^hold') then pcall(proj.holdEntrances) end
+		pcall(proj.spaceAtSpawn)
+	end
 	-- Wave scripts only dispose actors in their own arrays. Retire transferred
 	-- copies at the same boundary instead of leaving mobs in yesterday's arena.
 	for key,r in pairs(mine) do
@@ -5334,10 +5881,12 @@ function W.frame(now)
 		end
 	end
 	pcall(scanBackpacks, now)
-	pcall(scanSpecials, now)
 	local ok, err = pcall(scan, now)
 	if not ok then log('скан ' .. tostring(err)) end
+	pcall(scanSpecials, now)
 	W.stage = 'send'
+	ok,err=pcall(rides.tick,now)
+	if not ok then log('seat '..tostring(err)) end
 	ok, err = pcall(sendOwned, now)
 	if not ok then log('отправка ' .. tostring(err)) end
 	W.stage = 'shots'
@@ -5346,12 +5895,22 @@ function W.frame(now)
 	W.stage = 'throws'
 	ok, err = pcall(watchThrows)
 	if not ok then log('броски ' .. tostring(err)) end
-	pcall(proj.watchExplosions)
-	pcall(proj.watchFires)
+	ok,err=pcall(effects.blasts,now)
+	if not ok then log('взрывы '..tostring(err)) end
+	ok,err=pcall(effects.fires,now)
+	if not ok then log('огонь '..tostring(err)) end
 	pcall(proj.watchCarActions)
-	pcall(proj.watchGates)
+	ok,err=pcall(gates.tick,now,pingMs)
+	if not ok then log('ворота '..tostring(err)) end
 	W.stage = 'copies'
+	if proj.versus and rides.enabled and not zh.quiet and not zh.paused then
+		ok,err=pcall(versus.frame,W,proj,valid,call,sendHit,now)
+		if not ok then log('Versus '..tostring(err)) end
+	end
 	ok, err = pcall(driveCopies, now)
+	if ok and proj.mode=='crazy' and rides.enabled and W.live and not deadAt and not zh.quiet and not zh.paused then
+		ok,err=pcall(proj.aircraft.poll,W,net,valid,now)
+	end
 	if ok then ok, err = pcall(proj.scriptedImpacts, now) end
 	if not ok then log('копии ' .. tostring(err)) end
 	W.stage = 'aggro'
@@ -5373,6 +5932,11 @@ function W.frame(now)
 end
 
 function W.reset()
+	effects.reset()
+	gates.reset()
+	W.loadingLoot=nil
+	rides.reset()
+	motion.reset()
 	proj.resetAudio()
 	proj.pinned, proj.escaped = nil, nil
 	npcDmg.launch = nil
@@ -5380,10 +5944,7 @@ function W.reset()
 	clearEvacBlip()
 	esc.sent,esc.seq,esc.cancelled,esc.rescued=false,nil,false,false
  lastHit.id, lastHit.weapon, lastHit.at = 0, 0, -1e9
-	if zh.guest then
-		zh.guest = false
-		pcall(mem.wi32, mem.scmBase() + zh.IN_INT, 0)
-	end
+	W.population(nil)
 	flushPendingDel(clock(), true)
 	for id, r in pairs(ents) do
 		if r.copy or r.inherited then dropLocal(r, true, true) end

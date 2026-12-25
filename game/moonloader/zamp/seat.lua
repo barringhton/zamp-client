@@ -317,7 +317,7 @@ function M.enter(say)
 			taskEnterCarAsPassenger(PLAYER_PED, h, 10000, s)
 			enteringCar = {handle = h, ptr = car, seen = false}
 			enteringAt = os.clock()
-			return
+			return car,s+1
 		end
 	end
 	say(i18n.t('seat_full'))

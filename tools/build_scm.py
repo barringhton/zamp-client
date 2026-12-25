@@ -74,6 +74,7 @@ def stage():
     insert('systems/gamemode_survival/Gamemode Survival Start Text.txt', 31, '$PHRASES_OFF_FLAG = 1', ':ZMP_DATED')
     insert('systems/survivors/Random Survivors.txt', 10483, 'if and', ':ZMP_COMPANION_OPEN')
     insert('systems/survivors/Random Survivors.txt', 320, '$TEMP_XP =', ':ZMP_RECRUIT_XP', True)
+    insert('systems/survivors/Random Survivors Versus.txt', 1408, 'if', ':ZMP_VRS_LIFE_CHECK')
     insert('systems/gamemode_versus/Gamemode Versus.txt', 280, '0209: 10@', ':ZMP_VERSUS_SETUP')
     insert('systems/car/Car Saving Menu.txt', 121, 'if and', ':ZMP_CARS_OPEN')
     inv = 'systems/player/Player Inventory.txt'

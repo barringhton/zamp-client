@@ -142,12 +142,12 @@ int main(int argc, char **argv) {
 
     const char *mods[] = {
         "aggro", "boot", "camp", "fixes", "group", "garage", "gunmenu", "i18n", "inv", "journal", "keys", "match",
-        "mem", "names", "net", "proto", "rules", "scripttext", "seat",
+        "effects", "gates", "mem", "motion", "names", "net", "proto", "rides", "versus", "aircraft", "rules", "scripttext", "seat",
         "shot", "state", "ui", "weapons", "world", NULL
     };
 
     uint64_t seed = 0x7A616D7032303236ULL;
-    struct { char mod[64]; char sym[64]; size_t len; uint64_t key; } entries[32];
+    struct { char mod[64]; char sym[64]; size_t len; uint64_t key; } entries[sizeof(mods)/sizeof(mods[0])];
     int nent = 0;
 
     /* 1. Compile all zamp.<mod> submodules */

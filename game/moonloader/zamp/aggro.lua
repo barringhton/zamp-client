@@ -4,13 +4,13 @@ local A = {}
 
 local SLOTS = 20
 -- Ped, target, targetFound, targetPlayer global arrays verified in 81.9e main.scm (20 slots each):
---   ZOMBSYS (0x3FF4 / 0x40F0)
+--   ZOMBSYS (0x3FF4 / 0x40F0 / 0x4144)
 --   TANK    (0x4198 / 0x41EC / 0x4240 / 0x4294)
 --   HUNTER  (0x4588)
 --   CHARGER (0x45DC / 0x4630 / 0x4684 / 0x46D8)
 --   WITCH   (0x4828 / 0x487C / 0x48D0 / 0x4924)
 local SLOT_GROUPS = {
-	{0x3FF4, 0x40F0, nil,    nil,    false},
+	{0x3FF4, 0x40F0, 0x4144, nil,    false},
 	{0x4198, 0x41EC, 0x4240, 0x4294, true},
 	{0x4588, nil,    nil,    nil,    true},
 	{0x45DC, 0x4630, 0x4684, 0x46D8, true},
@@ -45,25 +45,16 @@ local function isPlayerInfected(r)
 	return s and s.infected == true
 end
 
-local function isLocalInfected(base, pp)
-	if base == 0 or pp == 0 then return false end
-	if mem.i32(base + 49192) ~= 1 and mem.i32(base + 49188) ~= 1 then return false end
-	for sl = 2, 6 do
-		if mem.i32(pp + mem.P_WEAPONS + sl * mem.WEAPON_SIZE) > 0 then return false end
-	end
-	return true
-end
-
 -- Copies of other players (primary) and remote squadmates (secondary, with a
 -- small distance bias) a zombie or hostile NPC could go for.
--- When versus/mutation is active, zombies only target human players/squads
+-- When Versus is active, zombies only target human players/squads
 -- (never infected players!), while human NPCs only target infected players.
 local function targets(players, ents, out, bias, wantInfected)
 	for k = #out, 1, -1 do out[k] = nil end
 	for k in pairs(bias) do bias[k] = nil end
 	local seen = {}
 	for id, p in pairs(players) do
-		local r = not (p and p.afk) and ents[id] or nil
+		local r = not (p and p.paused) and ents[id] or nil
 		if r and r.copy and r.made and r.handle and r.handle ~= 0 and r.ptr and r.ptr ~= 0 and not r.deadDone
 			and ped(r.handle) == r.ptr and mem.f32(r.ptr + mem.P_HEALTH) > 0 then
 			local inf = isPlayerInfected(r)
@@ -75,7 +66,8 @@ local function targets(players, ents, out, bias, wantInfected)
 	end
 	if wantInfected ~= true then
 		for id, r in pairs(ents) do
-			if not seen[id] and r and r.copy and r.made and r.kind == 1 and r.handle and r.handle ~= 0
+			if not seen[id] and r and ((r.copy and r.made) or (wantInfected==false and r.mine and r.guard))
+				and r.kind == 1 and r.handle and r.handle ~= 0
 				and r.ptr and r.ptr ~= 0 and not r.deadDone
 				and r.spawn and r.spawn:byte(2) ~= 1
 				and ped(r.handle) == r.ptr and mem.f32(r.ptr + mem.P_HEALTH) > 0
@@ -94,6 +86,53 @@ local infCands = {}
 local infBias = {}
 local candByTarget = {}
 local inZombSys = {}
+-- The native firing_weapon opcode only sees local weapons. Mirror the
+-- ZOMBSYS hearing roll once per new remote burst, with its quiet exceptions.
+local quiet = {[23]=true,[37]=true,[41]=true,[42]=true,[43]=true,
+	[109]=true,[114]=true,[148]=true,[180]=true,[210]=true}
+
+function A.shot(r,weapon,count,now)
+	if quiet[weapon] or count<1 then return end
+	local n=r.noiseAt and now-r.noiseAt<450 and r.noiseCount or 0
+	r.noiseAt,r.noiseCount=now,math.min(8,(n or 0)+count)
+end
+
+function A.hit(r,by,now)
+	if not by or not by.copy or by.kind~=1 or not by.spawn or by.spawn:byte(2)~=1 then return end
+	r.provokedBy,r.provokedUntil=by,now+3200
+end
+
+local function hears(base,zp,r,d,now)
+	if d>=10000 or not r.noiseCount or not r.noiseAt or now-r.noiseAt>=450 then return false end
+	if mem.i32(base+0xC2BC)~=0 or mem.i32(base+0xEF6C)~=0 or mem.i32(base+0xCABC)~=0
+		or mem.model(zp)==mem.i32(base+0x220) then return false end
+	local max=mem.i32(base+0xC428)
+	local roll=mem.i32(base+0xC42C)
+	if max<1 or max>1000 or roll<0 or roll>=max then return false end
+	return math.random()<1-(1-1/max)^r.noiseCount
+end
+
+local function stopped(ptr,owned,players)
+	local p=owned[ptr]
+	local remote=p and p.copy and players[p.id]
+	return remote and remote.paused
+end
+
+-- Mirror Zombie.txt when changing targets. Riders on a bike can be hit
+-- directly. The ordinary infected use style 25 only against enclosed cars.
+local function chase(h,target,car,regular)
+	if regular then
+		local class=car~=0 and mem.u32(car+mem.V_CLASS)
+		if class==9 or class==10 then car=0 end
+		pcall(giveMeleeAttackToChar,h,car~=0 and 25 or 5,6)
+	end
+	if car==0 then
+		pcall(taskKillCharOnFoot,h,target)
+	else
+		local ch=mem.handleOf(mem.VEH_POOL,mem.VEH_SIZE,car)
+		if ch then pcall(taskDestroyCar,h,ch) end
+	end
+end
 
 function A.tick(now, players, ents, owned)
 	if now < nextAt then return end
@@ -106,7 +145,7 @@ function A.tick(now, players, ents, owned)
 	end
 	local base = mem.scmBase()
 	if base == 0 then return end
-	local versusMode = mem.i32(base + 49192) == 1 or mem.i32(base + 49188) == 1
+	local versusMode = mem.versus(base)
 	-- Zombies / special infected only target non-infected (human) players & squads.
 	if versusMode then
 		targets(players, ents, cands, candBias, false)
@@ -120,13 +159,17 @@ function A.tick(now, players, ents, owned)
 		for _,r in pairs(ents) do
 			if r.mine and r.inherited then inherited = true; break end
 		end
-		if not inherited then return end
+		if not inherited then
+			local paused=false
+			for _,p in pairs(players) do if p.paused then paused=true;break end end
+			if not paused then return end
+		end
 	end
 	for k in pairs(inZombSys) do inZombSys[k] = nil end
 	local pp0 = mem.playerPed()
 	local myAlive0 = pp0 ~= 0 and mem.f32(pp0 + mem.P_HEALTH) > 0
 	local myArea0 = pp0 ~= 0 and mem.u8(pp0 + mem.E_AREA) or 0
-	local myInf0 = isLocalInfected(base, pp0)
+	local myInf0 = mem.infected(base)
 	for gIdx, grp in ipairs(SLOT_GROUPS) do
 		local zArr, tArr, fArr, pArr, isSpec = grp[1], grp[2], grp[3], grp[4], grp[5]
 		for i = 0, SLOTS - 1 do
@@ -134,25 +177,37 @@ function A.tick(now, players, ents, owned)
 			local zh = mem.i32(base + zArr + 4 * i)
 			local zp = ped(zh)
 			if zp and zp ~= 0 then inZombSys[zp] = true end
-			if zp and zp ~= 0 and mem.f32(zp + mem.P_HEALTH) > 0 and mem.pedInCar(zp) == 0 then
+			local actor=owned[zp]
+			if zp and zp ~= 0 and not (actor and actor.copy) and mem.f32(zp + mem.P_HEALTH) > 0 and mem.pedInCar(zp) == 0 then
 				local zArea = mem.u8(zp + mem.E_AREA)
 				local cur = tArr and mem.i32(base + tArr + 4 * i) or NONE
 				local cp = ped(cur)
-				local curOk = cp and mem.u8(cp + mem.E_AREA) == zArea
+				local asleep=cp and (stopped(cp,owned,players) or versusMode and
+					((cp==pp0 and myInf0) or (owned[cp] and owned[cp].copy and isPlayerInfected(owned[cp]))))
+				-- A script may leave a previous target handle in a slot it
+				-- has stopped tracking. Only a live, acquired target is busy.
+				local curOk = cp and not asleep and mem.u8(cp + mem.E_AREA) == zArea
+					and mem.f32(cp + mem.P_HEALTH)>0 and (not fArr or mem.i32(base+fArr+4*i)~=0)
 				local bd = curOk and dist2(zp, cp) or math.huge
 				if myAlive0 and (not versusMode or not myInf0) and myArea0 == zArea then
 					local dm = dist2(zp, pp0)
 					if dm < bd then bd = dm end
 				end
-				local best = nil
+				local best, heard
 				for _, r in ipairs(cands) do
 					if mem.u8(r.ptr + mem.E_AREA) == zArea then
 						local d = dist2(zp, r.ptr)
 						local b = candBias[r] or 0
 						local eff = math.sqrt(d) + b
-						if d < REACH * REACH and (r.handle == cur or (eff + MARGIN) ^ 2 < bd) then
+						if actor and actor.provokedBy==r and now<actor.provokedUntil and d<10000 then
+							best,bd=r,d
+							break
+						end
+						if not isSpec and not curOk and (not best or d<bd) and hears(base,zp,r,d,now) then
+							best,bd,heard=r,d,r
+						elseif d < REACH * REACH and (r.handle == cur or (eff + MARGIN) ^ 2 < bd) then
 							best, bd = r, eff * eff
-							if r.handle == cur and b == 0 then break end
+							if r.handle==cur and b==0 and not (actor and actor.provokedBy and now<actor.provokedUntil) then break end
 						end
 					end
 				end
@@ -161,7 +216,15 @@ function A.tick(now, players, ents, owned)
 					hunter.prey = best
 					hunter.preyAt = now
 				end
-				if best and not (hunter and hunter.pin) then
+				if asleep and not best then
+					local localTarget=myAlive0 and (not versusMode or not myInf0) and myArea0==zArea and bd<REACH*REACH
+					if tArr then mem.wi32(base+tArr+4*i,localTarget and PLAYER_PED or NONE) end
+					if fArr then mem.wi32(base+fArr+4*i,localTarget and 1 or 0) end
+					if pArr then mem.wi32(base+pArr+4*i,localTarget and 1 or 0) end
+					pcall(clearCharTasks,zh)
+					if localTarget then chase(zh,PLAYER_PED,mem.pedInCar(pp0),not isSpec) end
+					taskedAt[tKey]=nil
+				elseif best and not (hunter and hunter.pin) then
 					if tArr and best.handle ~= cur then
 						mem.wi32(base + tArr + 4 * i, best.handle)
 						taskedAt[tKey] = nil
@@ -173,16 +236,11 @@ function A.tick(now, players, ents, owned)
 					local car = mem.pedInCar(best.ptr)
 					local want = car ~= 0 and car or best.ptr
 					local any, victim = mem.killTask(zp)
-					local canAssign = isSpec or victim ~= 0 or not any
+					local canAssign = heard==best or isSpec or victim ~= 0 or not any or (actor and actor.provokedBy==best and now<actor.provokedUntil)
 					if victim ~= want and canAssign
 						and now - (taskedAt[tKey] or -RETASK) >= RETASK then
 						taskedAt[tKey] = now
-						if car == 0 then
-							pcall(taskKillCharOnFoot, zh, best.handle)
-						else
-							local ch = mem.handleOf(mem.VEH_POOL, mem.VEH_SIZE, car)
-							if ch then pcall(taskDestroyCar, zh, ch) end
-						end
+						chase(zh,best.handle,car,not isSpec)
 					end
 				end
 			end
@@ -197,7 +255,7 @@ function A.tick(now, players, ents, owned)
 	local myCar = mem.pedInCar(pp)
 	local myArea = mem.u8(pp + mem.E_AREA)
 	local myAlive = mem.f32(pp + mem.P_HEALTH) > 0
-	local myInf = isLocalInfected(base, pp)
+	local myInf = mem.infected(base)
 	for k in pairs(candByTarget) do candByTarget[k] = nil end
 	for _, list in ipairs({cands, infCands}) do
 		for _, c in ipairs(list) do
@@ -212,7 +270,7 @@ function A.tick(now, players, ents, owned)
 			local ptype = mem.u32(r.ptr + mem.P_TYPE)
 			local isZmb = (ptype == 23) or (r.spawn and #r.spawn >= 5 and r.spawn:byte(5) > 0)
 			if ptype ~= 26 and mem.f32(r.ptr + mem.P_HEALTH) > 0 and mem.pedInCar(r.ptr) == 0 then
-				-- In versus/mutation: zombies only target non-infected; human NPCs only target infected.
+				-- In Versus: zombies only target non-infected; human NPCs only target infected.
 				local useList, useBias, canTargetMe
 				if versusMode then
 					if isZmb then
@@ -226,10 +284,17 @@ function A.tick(now, players, ents, owned)
 				local any, victim = mem.killTask(r.ptr)
 				local curIsMe = victim == pp or (myCar ~= 0 and victim == myCar)
 				local curCand = not curIsMe and victim ~= 0 and candByTarget[victim] or nil
+				if versusMode and ((curIsMe and not canTargetMe) or
+					(curCand and curCand.spawn and curCand.spawn:byte(2)==1 and
+					isPlayerInfected(curCand)==isZmb)) then
+					pcall(clearCharTasks,r.handle)
+					curIsMe,curCand=false,nil
+				end
 				-- GTA may retain the chase task but null its target when the
 				-- previous owner respawns. Only inherited peds lack an SCM AI.
-				local orphan = r.inherited and not curIsMe and not curCand
-				if orphan or (any and (curIsMe or curCand)) then
+				local orphan = (r.inherited and not curIsMe and not curCand) or (any and stopped(victim,owned,players))
+				local hit=r.provokedBy and now<r.provokedUntil and (isZmb or r.aggressor)
+				if hit or orphan or (any and (curIsMe or curCand)) then
 					local rArea = mem.u8(r.ptr + mem.E_AREA)
 					local curD = math.huge
 					if curIsMe then
@@ -241,15 +306,21 @@ function A.tick(now, players, ents, owned)
 					local best, bestIsMe, bd = nil, false, curD
 					if canTargetMe and not curIsMe and myAlive and myArea == rArea then
 						local d = dist2(r.ptr, pp)
-						if d < REACH * REACH and (math.sqrt(d) + 4) ^ 2 < bd then
+						local heard=r.pilot and isZmb and not curCand and owned[pp] and hears(base,r.ptr,owned[pp],d,now)
+						if (d < REACH * REACH or heard) and (math.sqrt(d) + 4) ^ 2 < bd then
 							best, bestIsMe, bd = nil, true, d
 						end
 					end
 					for _, c in ipairs(useList) do
-						if c ~= curCand and mem.u8(c.ptr + mem.E_AREA) == rArea then
+						if mem.u8(c.ptr + mem.E_AREA) == rArea then
 							local d = dist2(r.ptr, c.ptr)
 							local eff = math.sqrt(d) + (useBias[c] or 0)
-							if d < REACH * REACH and (eff + 4) ^ 2 < bd then
+							if hit and r.provokedBy==c and d<10000 then
+								best,bestIsMe=c~=curCand and c or nil,false
+								break
+							elseif c~=curCand and isZmb and not curCand and not curIsMe and d<bd and hears(base,r.ptr,c,d,now) then
+								best,bestIsMe,bd=c,false,d
+							elseif c~=curCand and d < REACH * REACH and (eff + 4) ^ 2 < bd then
 								best, bestIsMe, bd = c, false, eff * eff
 							end
 						end
@@ -257,27 +328,16 @@ function A.tick(now, players, ents, owned)
 					if (best or bestIsMe) and now - (taskedAt[r.ptr] or -RETASK) >= RETASK then
 						taskedAt[r.ptr] = now
 						if orphan and any then pcall(clearCharTasksImmediately, r.handle) end
-						if bestIsMe then
-							if myCar == 0 then
-								pcall(taskKillCharOnFoot, r.handle, PLAYER_PED)
-							else
-								local ch = mem.handleOf(mem.VEH_POOL, mem.VEH_SIZE, myCar)
-								if ch then pcall(taskDestroyCar, r.handle, ch) end
-							end
-						else
-							local car = mem.pedInCar(best.ptr)
-							if car == 0 then
-								pcall(taskKillCharOnFoot, r.handle, best.handle)
-							else
-								local ch = mem.handleOf(mem.VEH_POOL, mem.VEH_SIZE, car)
-								if ch then pcall(taskDestroyCar, r.handle, ch) end
-							end
-						end
+						chase(r.handle,bestIsMe and PLAYER_PED or best.handle,
+							bestIsMe and myCar or mem.pedInCar(best.ptr),
+							isZmb and r.spawn and r.spawn:byte(5)==0)
 					end
 				end
 			end
 		end
 	end
+	if owned[pp] then owned[pp].noiseCount=nil end
+	for _,r in ipairs(cands) do r.noiseCount=nil end
 end
 
 return A

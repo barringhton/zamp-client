@@ -79,6 +79,19 @@ local function currentCamp()
 	return c
 end
 
+-- Identify a resident by his CAMP slot even when a fight has taken
+-- him away from the original guard post. Handles stay local to GTA.
+function C.anchor(h)
+	if not h or h<=0 or base()==0 then return end
+	for i=0,SLOTS-1 do
+		if g(NPCS+4*i)==h then
+			local c=currentCamp()
+			if c then return 0x5D7800+c*16+i end
+			return
+		end
+	end
+end
+
 local function ped(h)
 	if not h or h == NONE or h == 0 then return nil end
 	return mem.fromHandle(mem.PED_POOL, mem.PED_SIZE, h)
@@ -135,7 +148,7 @@ local function pick(ptr, list, ents, meToo, players)
 	local best, bd = nil, REACH * REACH
 	for id in pairs(list) do
 		local p = players and players[id]
-		local r = not (p and p.afk) and ents[id] or nil
+		local r = not (p and p.paused) and ents[id] or nil
 		if r and r.copy and r.made and r.handle and r.handle ~= 0 and r.ptr and r.ptr ~= 0 and not r.deadDone and ped(r.handle) == r.ptr
 			and mem.f32(r.ptr + mem.P_HEALTH) > 0 and mem.u8(r.ptr + mem.E_AREA) == area then
 			local tx, ty, tz = mem.pos(r.ptr)
