@@ -66,6 +66,8 @@ jump @ZMP_OPEN_COMMON
 jump @ZMP_OPEN_SPECIAL
 jump @ZMP_TANK_IMPULSE
 jump @ZMP_VRS_LIFE
+jump @ZMP_EVAC_HUD
+jump @ZMP_PARKING
 
 // Suppress the single-player title while the account prompt is up.
 // A new game started by GTA skips the first-start branch.
@@ -95,6 +97,22 @@ jump @ZOM_CRE
 // belong to the unused single-player mode selection panel.
 :ZMP_OPEN_COMMON
 0084: $ZOMBIES_NOTSPAWN = $PANEL5_ACTIVE_ROW
+return
+
+// PARK_C randomizes the parking slots after GMD_SRV has already used
+// the camp roster. Let the server reconcile the new table before the
+// first car is created. PARK_C uses slots 1..109, never created[0].
+:ZMP_PARKING
+gosub @PARK_CARS_SETTINGS
+$PARK_CAR_CREATED[0] = -1
+32@ = 0
+:ZMP_WAIT_PARKING
+wait 0
+if or
+not $PARK_CAR_CREATED[0] == -1
+32@ > 4900
+jf @ZMP_WAIT_PARKING
+$PARK_CAR_CREATED[0] = 0
 return
 
 :ZMP_OPEN_SPECIAL
@@ -440,22 +458,249 @@ $SAVE_WAIT_TIME = 0
 $RADIO_HELP_FLAG = 0
 jump @RADIO_SAVE_CHECK
 
-// A defender taking over the flare has already heard the dispatch.
-// Preserve the game's normal horde and vehicle sequence either way.
+// The server has already accepted the call. The native flare animation
+// still plays, but the single-player dialogue cannot consume team time.
 :ZMP_RADIO
-if
-$ZAMP_ARENA_ON == 1
-then
 jump @ZMP_HORDE
-end
-$RADIO_SOUND = Audiostream.Load("AUDIO\SOUNDS\Radio.mp3")
-jump @ZMP_PLAY_DISPATCH
 
-// Warn a defender outside the perimeter. Water and the perimeter never
-// stop the server clock. Boarding still requires reaching the transport.
+// Some native rescue boxes exclude large parts of the pier. Use the
+// radius of the actual signal and let the next check clear a short hint.
 :ZMP_CHECK_ZONE
-00BC: show_text_highpriority GXT 'ZRETURN' time 3000 flag 1
+if
+80EC: not actor PLAYER_ACTOR sphere 0 near_point $CAR_DES_X $CAR_DES_Y radius 50.0 50.0
+then
+00BC: show_text_highpriority GXT 'ZRETURN' time 400 flag 1
+end
 jump @ZMP_CHECK_DEADLINE
+
+// The controller already runs SALVAT. All other clients have this HUD
+// thread, with separate countdown labels for defence and boarding.
+:ZMP_EVAC_HUD
+0@ = 0
+9@ = 0
+14@ = 0
+:ZMP_EVAC_STEP
+wait 50
+008B: 1@ = $ZAMP_ARENA_ON
+// The pilot starts fading before SALVAT replaces its driver and reverses
+// the boat for its exit route. Cover those same frames for passengers.
+if
+$ZAMP_ARENA_Z == -3
+then
+$ZAMP_ARENA_Z = 0
+fade 0 120
+end
+if
+$ZAMP_ARENA_Z == -4
+then
+$ZAMP_ARENA_Z = 0
+fade 1 200
+end
+if
+1@ == 3
+then
+014F: stop_timer $ZAMP_HOLD_LOC
+jump @ZMP_PASSAGE
+end
+if
+1@ == 5
+then
+1@ = 2
+if
+9@ == 0
+then
+gosub @ZMP_EMBARK
+end
+else
+if
+9@ == 1
+then
+0465: remove_actor PLAYER_ACTOR from_turret_mode
+Camera.Restore_WithJumpCut
+0337: set_actor PLAYER_ACTOR visibility 1
+06AB: set_actor PLAYER_ACTOR all_weapons_hidden 0
+04D8: set_actor PLAYER_ACTOR drowns_in_water 1
+actor.SetImmunities(PLAYER_ACTOR,0,0,0,0,0)
+actor.PutAtNoOffset(PLAYER_ACTOR,10@,11@,12@)
+player.CanMove(PLAYER_CHAR) = true
+9@ = 0
+end
+end
+if
+not $SAVING_STARTED == 0
+then
+1@ = 0
+end
+if
+1@ == 4
+then
+1@ = 2
+if and
+$PANEL_OPEN == 0
+88FE: not text_box_displayed
+then
+09C1: add_next_text_to_brief_history 0
+03E5: show_text_box 'ZMPDOCK'
+14@ = 1
+end
+else
+if
+14@ == 1
+then
+14@ = 0
+if
+$PANEL_OPEN == 0
+then
+03E6: remove_text_box
+end
+end
+end
+if
+003B: 0@ == 1@
+then
+jump @ZMP_EVAC_STEP
+end
+if
+0@ > 0
+then
+014F: stop_timer $ZAMP_HOLD_LOC
+end
+0085: 0@ = 1@
+if
+0@ == 1
+then
+03C3: set_timer_to $ZAMP_HOLD_LOC type 1 GXT 'INV53'
+end
+if
+0@ == 2
+then
+03C3: set_timer_to $ZAMP_HOLD_LOC type 1 GXT 'INV152'
+end
+jump @ZMP_EVAC_STEP
+
+// Only SALVAT drives the rescue vehicle. The passengers follow its live
+// network copy. Missing the final stream update must not block victory.
+:ZMP_PASSAGE
+$END_SAVING = 1
+$SAVESTATUS = 1
+$SALVATION_FLAG = 1
+$HUD_REMOVE = 1
+$ALLOW_HUNGER = 0
+$ZOMBIE_SPAWN_ON_COORD = 0
+$DELETE_SOUND = 1
+$SATIETY_LEVEL = 600.0
+$FATIGUE_LEVEL = 0.0
+09BD: allow_other_threads_to_display_text_boxes 0
+player.CanMove(PLAYER_CHAR) = false
+actor.SetImmunities(PLAYER_ACTOR,1,1,1,1,1)
+04D8: set_actor PLAYER_ACTOR drowns_in_water 0
+fade 0 0
+wait 250
+text.RemoveTextBox()
+text.ClearAll()
+02A3: enable_widescreen 1
+0A48: enable_menu_access_in_widescreen_mode 1
+BLACK_POLOSKI_ON = 1
+0A8C: write_memory 0xBB4A72 size 1 value 1 virtual_protect 0
+if
+9@ == 0
+then
+gosub @ZMP_EMBARK
+end
+jump @ZMP_PASSAGE_CAMERA
+
+:ZMP_EMBARK
+008B: 2@ = $ZAMP_ARENA_X
+if and
+2@ > 0
+056E: car 2@ defined
+then
+9@ = 1
+// Signal the exact frame that takes control away from the passenger.
+// Shots can still leave the barrel while the server accepts the seat.
+$ZAMP_ARENA_X = -1
+actor.StorePos(PLAYER_ACTOR,10@,11@,12@)
+0687: clear_actor PLAYER_ACTOR task
+player.CanMove(PLAYER_CHAR) = false
+actor.SetImmunities(PLAYER_ACTOR,1,1,1,1,1)
+04D8: set_actor PLAYER_ACTOR drowns_in_water 0
+text.RemoveTextBox()
+06AB: set_actor PLAYER_ACTOR all_weapons_hidden 1
+if
+0137: car 2@ model == 473
+then
+0464: put_actor PLAYER_ACTOR into_turret_on_car 2@ at_car_offset -0.5 -0.8 1.0 position 0 shooting_angle_limit 0.0 with_weapon 0
+04EB: AS_actor PLAYER_ACTOR crouch 1
+else
+0337: set_actor PLAYER_ACTOR visibility 0
+0464: put_actor PLAYER_ACTOR into_turret_on_car 2@ at_car_offset 0.0 0.0 0.3 position 0 shooting_angle_limit 0.0 with_weapon 0
+end
+gosub @ZMP_DECK_VIEW
+end
+return
+
+:ZMP_DECK_VIEW
+0407: store_coords_to 3@ 4@ 5@ from_car 2@ with_offset -3.2 -6.0 2.8
+car.StorePos(2@,6@,7@,8@)
+8@ += 0.7
+Camera.SetPosition(3@,4@,5@,0.0,0.0,0.0)
+Camera.PointAt(6@,7@,8@,2)
+return
+
+:ZMP_PASSAGE_CAMERA
+04C4: store_coords_to 3@ 4@ 5@ from_actor PLAYER_ACTOR with_offset -4.0 -8.0 3.5
+actor.StorePos(PLAYER_ACTOR,6@,7@,8@)
+Camera.SetPosition(3@,4@,5@,0.0,0.0,0.0)
+Camera.PointAt(6@,7@,8@,2)
+wait 1550
+fade 1 2000
+$STATS_SHOW_END = 0
+$STATS_SHOW_FLAG = 0
+$STATS_SHOW_GAMEMODE = 1
+$STATS_CAN_BE_SKIPPED = 0
+13@ = 0
+32@ = 0
+:ZMP_PASSAGE_STEP
+wait 0
+if and
+13@ == 0
+32@ > 2000
+then
+13@ = 1
+create_thread @STS_SHW
+end
+if
+2@ > 0
+then
+if
+056E: car 2@ defined
+then
+0407: store_coords_to 3@ 4@ 5@ from_car 2@ with_offset -6.0 -10.0 4.0
+car.StorePos(2@,6@,7@,8@)
+Camera.SetPosition(3@,4@,5@,0.0,0.0,0.0)
+Camera.PointAt(6@,7@,8@,2)
+else
+2@ = 0
+end
+end
+if and
+$STATS_CAN_BE_SKIPPED == 1
+00E1: player 0 pressed_key 17
+then
+jump @ZMP_PASSAGE_END
+end
+if or
+32@ > 36000
+$STATS_SHOW_END == 1
+jf @ZMP_PASSAGE_STEP
+:ZMP_PASSAGE_END
+$STATS_SHOW_END = 1
+$STATS_TOTAL_SHOW_OFF_FLAG = 1
+fade 0 1500
+wait 1600
+0A8C: write_memory 0x0440F73 size 1 value 255 virtual_protect 1
+0A8C: write_memory 0xBA67A5 size 4 value 1 virtual_protect 0
+end_thread
 
 // Reuse the camp recruitment path of SURVVER. Its first parameter is
 // the original 1-based slot. Empty slots still run their normal ambient
@@ -971,17 +1216,26 @@ jump @ZMP_COMPANION_OPEN
 // Retain normal walk-up boarding and allow Use from the nearby dock.
 // No global timer changes or temporary rewriting of SCM operands.
 :ZMP_DOCK
-if or
+// An attached teammate must not be able to push the boat away from
+// the dock. Release it before SALVAT starts the outbound path.
+Car.LockInCurrentPosition($SAVE_CAR_PLACE) = True
+if
 0205: actor PLAYER_ACTOR near_car $SAVE_CAR_PLACE radius 3.5 3.5 3.5 flag 0
-UNITED_MAP == 1
 then
-jump @CHECKING_ENTER_BOATBBBBB
+jump @ZMP_BOAT_DEPART
 end
 if and
 044B: actor PLAYER_ACTOR on_foot
-84AD: not actor PLAYER_ACTOR in_water
-0205: actor PLAYER_ACTOR near_car $SAVE_CAR_PLACE radius 20.0 20.0 10.0 flag 0
+0205: actor PLAYER_ACTOR near_car $SAVE_CAR_PLACE radius 22.0 22.0 10.0 flag 0
 $PANEL_OPEN == 0
+jf @ZMP_DOCK_OUT
+if
+0205: actor PLAYER_ACTOR near_car $SAVE_CAR_PLACE radius 20.0 20.0 10.0 flag 0
+then
+$ZAMP_ARENA_X = -7
+end
+if
+$ZAMP_ARENA_X == -7
 jf @CHECKING_ENTER_BOAT
 if or
 ZMP_GATE == 46
@@ -989,7 +1243,7 @@ ZMP_GATE == 46
 then
 ZMP_GATE = 0
 03E6: remove_text_box
-jump @CHECKING_ENTER_BOATBBBBB
+jump @ZMP_BOAT_DEPART
 end
 if
 88FE: not text_box_displayed
@@ -998,6 +1252,71 @@ then
 03E5: show_text_box 'ZMPDOCK'
 end
 jump @CHECKING_ENTER_BOAT
+:ZMP_DOCK_OUT
+if
+$ZAMP_ARENA_X == -7
+then
+$ZAMP_ARENA_X = 0
+if
+$PANEL_OPEN == 0
+then
+03E6: remove_text_box
+end
+end
+jump @CHECKING_ENTER_BOAT
+:ZMP_BOAT_DEPART
+$ZAMP_ARENA_X = 0
+// The radio operator can reach the boat before the passengers. Wait on
+// board until nearby teammates have boarded or the native timer runs out.
+// The ordinary SALVAT route still owns the driver, boat and closing scene.
+if and
+$ZAMP_ARENA_Y == 1
+$SAVE_WAIT_TIME > 1500
+then
+008B: 2@ = $SAVE_CAR_PLACE
+$ZAMP_ARENA_Z = -2
+33@ = 0
+0687: clear_actor PLAYER_ACTOR task
+player.CanMove(PLAYER_CHAR) = false
+actor.SetImmunities(PLAYER_ACTOR,1,1,1,1,1)
+04D8: set_actor PLAYER_ACTOR drowns_in_water 0
+06AB: set_actor PLAYER_ACTOR all_weapons_hidden 1
+text.RemoveTextBox()
+0464: put_actor PLAYER_ACTOR into_turret_on_car 2@ at_car_offset 0.5 -0.8 1.0 position 0 shooting_angle_limit 0.0 with_weapon 0
+04EB: AS_actor PLAYER_ACTOR crouch 1
+gosub @ZMP_DECK_VIEW
+:ZMP_BOAT_WAIT
+wait 0
+if and
+$ZAMP_ARENA_Y == 1
+$SAVE_WAIT_TIME > 1500
+33@ < 30000
+not car.Wrecked($SAVE_CAR_PLACE)
+not actor.Dead($SAVER)
+not actor.Dead(PLAYER_ACTOR)
+then
+jump @ZMP_BOAT_WAIT
+end
+0465: remove_actor PLAYER_ACTOR from_turret_mode
+Camera.Restore_WithJumpCut
+06AB: set_actor PLAYER_ACTOR all_weapons_hidden 0
+04D8: set_actor PLAYER_ACTOR drowns_in_water 1
+actor.SetImmunities(PLAYER_ACTOR,0,0,0,0,0)
+player.CanMove(PLAYER_CHAR) = true
+$ZAMP_ARENA_Z = 0
+if or
+car.Wrecked($SAVE_CAR_PLACE)
+actor.Dead($SAVER)
+actor.Dead(PLAYER_ACTOR)
+$SAVE_WAIT_TIME < 1
+then
+jump @CHECKING_ENTER_BOAT
+end
+end
+// SALVAT unlocks the boat when the outbound path and pilot are ready.
+// Unlocking during the driver change makes it pitch into the first swimmer.
+jump @CHECKING_ENTER_BOATBBBBB
+
 // Preserve C_MENU, including the stock one / five slot rules.
 :ZMP_CARS
 if or

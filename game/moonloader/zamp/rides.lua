@@ -7,7 +7,7 @@ local motion = require 'zamp.motion'
 local R = {}
 local W, net, clock
 local current, entering, leaving, requestAt, tap, wasDown
-local AVAILABLE, REQUEST, CHANGE, REJECT, DOOR = 0,1,2,3,4
+local AVAILABLE, REQUEST, CHANGE, REJECT, DOOR, CANCEL = 0,1,2,3,4,5
 
 local function carOK(c)
 	return c and c.kind==P.VEH and c.ptr and c.handle
@@ -171,6 +171,24 @@ function R.ratio(p,i)
 	return f==f and math.max(0,math.min(1,f)) or 0
 end
 
+-- Exact native entry/exit task and its target. A rejection for an old
+-- attempt must not interrupt another action or a different vehicle.
+function R.carTask(ped)
+	local intel=mem.u32(ped+mem.P_INTEL)
+	if intel~=0 then
+		for sl=0,3 do
+			local t=mem.u32(intel+4+sl*4)
+			if t~=0 then
+				local vt=mem.u32(t)
+				if vt==0x86EAAC then return 1,mem.u32(t+0x0C) end
+				if vt==0x86EADC then return 2,mem.u32(t+0x0C) end
+				if vt==0x86E828 then return 3,mem.u32(t+0x0C) end
+			end
+		end
+	end
+	return 0,0
+end
+
 function R.start(c,action,seat)
 	if not c or not c.id or not carOK(c) then return end
 	local now=clock()
@@ -270,6 +288,19 @@ local function updateDoor(now,pp)
 	-- confirmation that this ped finished entering the seat.
 	if (not d.finish and now-d.at>7500) or not carOK(c) or not c.id then current=nil; return end
 	local inCar=mem.pedInCar(pp)==c.ptr
+	if R.enabled and d.act==1 and not inCar and not d.finish and now-d.at>250 then
+		local act,ptr=R.carTask(pp)
+		if act==1 and ptr==c.ptr then
+			d.stopped=nil
+		else
+			d.stopped=d.stopped or now
+			if now-d.stopped>220 then
+				net:sendReliable(P.SEAT,P.writer(5):u8(CANCEL):u32(c.id):string())
+				current=nil
+				return
+			end
+		end
+	end
 	if (d.act==3 and not inCar) or (d.act~=3 and inCar) then d.finish=d.finish or now+480 end
 	local done=d.finish and now>=d.finish
 	if d.door<4 and mem.u32(c.ptr+mem.V_CLASS)<=2 then
@@ -367,6 +398,7 @@ function R.message(rd)
 	if rd.bad or (op~=CHANGE and op~=REJECT) or seat>8 then return end
 	if old==W.myId() then
 		if not leaving or leaving.id~=id then leaving={car=c,id=id,seat=seat} end
+		leaving.denied=(op==REJECT and seat==0)
 		if op==CHANGE and rd:left()>=12 then
 			local x,y,z=rd:f32(),rd:f32(),rd:f32()
 			if not rd.bad and math.abs(x)<30000 and math.abs(y)<30000 and math.abs(z)<30000 then
@@ -395,7 +427,14 @@ function R.tick(now)
 	tap,wasDown=nil,down
 	if leaving then
 		local c=W.ents[leaving.id] or leaving.car
-		if not carOK(c) or mem.pedInCar(pp)~=c.ptr or mem.seatOf(c.ptr,pp)~=leaving.seat then
+		if leaving.denied and carOK(c) and mem.pedInCar(pp)==0 and current and current.car==c and current.act==1 then
+			local act,ptr=R.carTask(pp)
+			if act==1 and ptr==c.ptr then
+				pcall(clearCharTasksImmediately,PLAYER_PED)
+				current=nil
+			end
+			leaving=nil
+		elseif not carOK(c) or mem.pedInCar(pp)~=c.ptr or mem.seatOf(c.ptr,pp)~=leaving.seat then
 			leaving=nil
 		elseif leaving.origin then
 			c.claiming,c.claimKey=nil,nil

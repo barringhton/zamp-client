@@ -1018,10 +1018,10 @@ function U.giveLabels(nick)
 		'~g~W / S~w~   Select item~n~'..give..'Space~w~   Give~n~~y~Enter~w~   Exit'))
 end
 
-function U.dockLabel(key)
-	U.boardKey=key
+function U.dockLabel(key,transport)
+	U.boardKey,U.boardTransport=key,transport
 	local hint='~b~'..key..'~w~   '
-	setGxtEntry('ZMPDOCK',hint..nativeText('Сесть в катер','Board the boat'))
+	setGxtEntry('ZMPDOCK',hint..(transport and nativeText('Сесть в транспорт','Board rescue vehicle') or nativeText('Сесть в катер','Board the boat')))
 end
 
 local denials={

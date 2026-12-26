@@ -7,6 +7,8 @@ local motion = require 'zamp.motion'
 local G = {}
 local world,net,clock
 local panels, pending, scanAt
+local watched, broken, purgeAt
+local fenceModel={[1411]=true,[1412]=true,[1413]=true,[1447]=true,[1468]=true}
 local MOVING, OPEN, CLOSED = 0,1,2
 -- Handles used by GATES (including the Area 69 pair) and the custom gate
 -- threads. Offsets refer to the unmodified ZA 81.9e script global table.
@@ -14,6 +16,7 @@ local ranges={{0xbbf4,0xbbf8},{0xc964,0xc9bc},{0xf30c,0xf374},{0xc618,0xc624},{1
 
 function G.reset(restart)
 	panels,pending,scanAt={},restart and pending or {},0
+	watched,broken,purgeAt={},restart and broken or {},0
 end
 
 function G.init(w,n,c)
@@ -55,6 +58,56 @@ end
 
 function G.native(ptr)
 	return panels[ptr]~=nil
+end
+
+-- Level objects have unrelated pool handles on different machines. Match the
+-- actual installed panel (including height), never a neighbouring fence or
+-- one of the script-created gates. A pool unload is not an impact.
+local function fenceKey(model,x,y,z)
+	return ('%d:%.2f:%.2f:%.2f'):format(model,x,y,z)
+end
+
+function G.receiveFence(from,rd)
+	if from~=0 or rd:left()~=14 then return end
+	local x,y,z,model=rd:f32(),rd:f32(),rd:f32(),rd:u16()
+	if rd.bad or not fenceModel[model] then return end
+	broken[fenceKey(model,x,y,z)]={x=x,y=y}
+end
+
+function G.inspectFence(ptr,h,now)
+	local model=mem.model(ptr)
+	if not fenceModel[model] or mem.u8(ptr+mem.E_AREA)~=0 then return end
+	local pp=mem.playerPed()
+	if pp==0 then return end
+	local x,y,z=mem.pos(ptr)
+	local px,py,pz=mem.pos(pp)
+	local distance=(px-x)^2+(py-y)^2
+	if distance>110^2 then return end
+	local r=watched[h]
+	if not r or r.model~=model or r.x~=x or r.y~=y or r.z~=z then
+		r={key=fenceKey(model,x,y,z),model=model,x=x,y=y,z=z}
+		watched[h]=r
+	end
+	r.seen=now
+	local intact=mem.f32(ptr+0x154)>0 and bit.band(mem.u32(ptr+0x140),0x400)==0
+	if broken[r.key] then
+		if intact and now>=(r.retry or 0) and mem.u32(ptr+0x18)~=0 then
+			-- 0723 creates the same falling fragment and removes the collision.
+			r.retry=now+1000
+			pcall(breakObject,h,1500.0)
+			-- 0723 tears the model down but leaves the old HP on some builds.
+			if mem.fromHandle(mem.OBJ_POOL,mem.OBJ_SIZE,h)==ptr and bit.band(mem.u32(ptr+0x140),0x400)~=0 then
+				pcall(setObjectHealth,h,0)
+			end
+		end
+	elseif not intact and r.intact and distance<12^2 and math.abs(pz-z)<6 and rides.enabled then
+		local car=mem.pedInCar(pp)
+		if car~=0 and mem.u32(car+mem.V_DRIVER)==pp then
+			local w=P.writer(19):u8(P.EV_FENCE):f32(x):f32(y):f32(z):u16(model)
+			net:sendReliable(P.EVENT,w:u32(math.floor(world.serverNow())%4294967296):string())
+		end
+	end
+	r.intact=intact
 end
 
 local function match(model,hx,hy,hz)
@@ -191,6 +244,13 @@ function G.tick(now,ping,loading)
 	if pp==0 then return end
 	local x,y=mem.pos(pp)
 	if not x then return end
+	if now>=purgeAt then
+		purgeAt=now+1000
+		for h,r in pairs(watched) do if now-r.seen>1500 then watched[h]=nil end end
+		for k,r in pairs(broken) do
+			if (x-r.x)^2+(y-r.y)^2>190^2 then broken[k]=nil end
+		end
+	end
 	for ptr,r in pairs(panels) do
 		if (r.samples or now>=r.next) and mem.fromHandle(mem.OBJ_POOL,mem.OBJ_SIZE,r.handle)==ptr then
 			local m=mem.matrix(ptr)

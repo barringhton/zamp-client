@@ -75,6 +75,8 @@ namespace Zamp
 			// RND_CAM also started ZOM_CRE. Keep that responsibility once
 			// per game, without the menu camera or its background traffic.
 			new Patch(0x42779,CreateThread(0x310bde),CreateThread(NativeScript.ZMP_ZOMBIES)),
+			// PARK_C must use the same randomized parking plan on each client.
+			new Patch(0x29d442,Call(0x29dc85),Call(NativeScript.ZMP_PARKING)),
 			// CAMP (81.9e, Camp System.txt lines 1416, 1728, 1866, 1877,
 			// 2062, 2070) reopens spawns every frame just outside a safe zone.
 			// Consult the server role in that frame, before ZOMBSYS runs.
@@ -198,8 +200,8 @@ namespace Zamp
 			// here swallowed short E taps on slots two through five.
 			// Keep the checks for movement, incapacitation and animations.
 			new Patch(0x182cbe,new byte[]{0xd6,0,4,1,0x39,0,3,0x12,0,4,1,0x45,0x8e,4,2},Jump(0x182d32)),
-			// Shorten the dispatch wait for the initial call.
-			new Patch(0x16d6af,new byte[]{9,2,5,0x20,0x4e,1,0x60,0xea,0,0},new byte[]{9,2,5,0xe8,3,1,0xd0,7,0,0}),
+			// First instruction in ZMP_EV after its thread name.
+			new Patch(0x172dba,new byte[]{6,0,3,0,0,4,0},Jump(NativeScript.ZMP_EVAC_HUD)),
 			// SURV_DIFFICULTY_SELECT -> set selected and call DIFFUCLITY_EASY_SELECT.
 			new Patch(0x45e0c, new byte[]{4,0,2,0xe0,0xca,4,0,0x50,0,1,0xc9,0xad,6,0},
 				new byte[]{4,0,2,0xe0,0xca,4,1,0x50,0,1,0x12,0x5b,2,0})

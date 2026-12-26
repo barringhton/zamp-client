@@ -21,7 +21,7 @@ if not BASE.is_file():
     BASE = ROOT / 'sb3' / 'main_819e_zamp.scm'
 NATIVE = ROOT / 'scm' / 'Session.txt'
 INSERT = 0x4A766D
-RESERVE = 8192
+RESERVE = 10240
 SIZE = 7968232
 
 
@@ -88,7 +88,6 @@ def stage():
     radio = game + 'Salvation.txt'
     insert(radio, 1511, 'if', ':ZMP_CHECK_DEADLINE')
     insert(radio, 1260, '$PHRASES_OFF_FLAG = 0', ':ZMP_HORDE')
-    insert(radio, 1092, 'Audiostream.Loop', ':ZMP_PLAY_DISPATCH')
     insert(radio, 950, 'if', ':ZMP_RESCUE_BEGIN')
 
 

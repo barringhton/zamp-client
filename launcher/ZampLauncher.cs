@@ -45,7 +45,7 @@ namespace Zamp
 
 	public class Launcher : Form
 	{
-		internal const string Release = "1.1.2";
+		internal const string Release = "1.1.3";
 		const string CLIENT_VERSION = "v" + Release;
 		const int PROTOCOL = 4;
 		static bool ValidNick(string name)

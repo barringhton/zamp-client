@@ -94,15 +94,17 @@ function Net:close()
 	self.sock = nil
 end
 
-function Net:frame(typ, body)
+function Net:frame(typ, body, lateSeq)
 	if not self.sock then return end
 	local h = self.hdr:reset()
-	h:u16(P.MAGIC):u8(P.VERSION):u8(typ):u16(self.localSeq):u16(self.remoteSeq):u32(self.recvBits)
+	h:u16(P.MAGIC):u8(P.VERSION):u8(typ):u16(self.localSeq):u16(lateSeq or self.remoteSeq):u32(lateSeq and 1 or self.recvBits)
 	local pkt = h:string() .. body
 	self.localSeq = (self.localSeq + 1) % 65536
 	self.lastSend = self.clock()
-	self.needAck = false
-	self.heard = 0
+	if not lateSeq then
+		self.needAck = false
+		self.heard = 0
+	end
 	ws.sendto(self.sock, pkt, #pkt, 0, self.to, ffi.sizeof(self.to))
 	self.sentBytes = self.sentBytes + #pkt + 28
 end
@@ -168,7 +170,8 @@ function Net:service()
 	local resendMs = math.max(RESEND_MIN_MS, math.min(RESEND_MAX_MS, (self.rttMs or 0) * 2 + 40))
 	local due = {}
 	for r, m in pairs(self.pending) do
-		if now - m.sentAt >= resendMs then
+		if now - m.sentAt >= resendMs or
+			(m.typ==P.HIT and m.firstAt==m.sentAt and now-m.sentAt>=RESEND_MIN_MS) then
 			due[#due + 1] = r
 		end
 	end
@@ -253,18 +256,35 @@ function Net:poll(out)
 					if d > MAX_HELD_AHEAD and not self.held[r] then
 						-- Leave seq unobserved so the server keeps resending once the gap drains.
 					else
-						self:observe(seq)
-						self.needAck = true
+						if self.have and delta(seq,self.remoteSeq)<=-32 then
+							-- SYNC bursts can overtake a reliable BIND, NEW or HIT.
+							-- Acknowledge it outside the 32-packet window without
+							-- rewinding the latest sequence or losing pending ACKs.
+							self.sentR[self.localSeq]=nil
+							self:frame(P.ACK,'',seq)
+						else
+							self:observe(seq)
+							self.needAck = true
+						end
 						if d == 0 then
 							out[#out + 1] = {t, payload:sub(3), true}
 							self.inR = (self.inR + 1) % 65536
 							while self.held[self.inR] do
-								out[#out + 1] = self.held[self.inR]
+								local msg=self.held[self.inR]
+								if msg~=true then out[#out + 1] = msg end
 								self.held[self.inR] = nil
 								self.inR = (self.inR + 1) % 65536
 							end
 						elseif d > 0 and not self.held[r] then
-							self.held[r] = {t, payload:sub(3), true}
+							local body=payload:sub(3)
+							if t==P.HIT and self.readyHit and self.readyHit(body) then
+								-- Consumed, but retain the slot until the gap closes.
+								-- A retry carries the same reliable sequence.
+								self.held[r]=true
+								out[#out+1]={t,body,true}
+							else
+								self.held[r] = {t, body, true}
+							end
 						end
 					end
 				else

@@ -28,17 +28,21 @@ local live = false
 local wasIn = false
 local fields = {}
 local canAck, prepared, waiting = false, false, nil
+local parkingGate, parkingPending = false, false
+local PARKING = 0x67d0 -- PARK_CAR_CREATED[0], the unused slot before car 1
 M.groups = {}
 
 function M.init(n) net = n end
 
 function M.newRound()
 	prepared, waiting, live, wasIn, pollAt = false, nil, false, false, 0
+	parkingPending = false
 end
 
 function M.reset()
 	M.newRound()
 	fields, canAck = {}, false
+	parkingGate = false
 	offs, world, last, M.groups = {}, {}, {}, {}
 	settleUntil, pollAt = 0, 0
 	live, wasIn = false, false
@@ -54,6 +58,19 @@ end
 
 local function globals()
 	return ffi.cast('int32_t *', mem.scmBase())
+end
+
+-- PARK_C writes the local pool handle at 0x5F24, then releases the car
+-- to the engine. Only the slot number has meaning in another game.
+local PARK_HANDLE = 0x5f24
+function M.parkingAnchor(handle)
+	if not parkingGate or mem.scmBase() == 0 then return end
+	local g = globals()
+	for i = 1, 109 do
+		if g[PARKING/4+i] == 1 and g[PARK_HANDLE/4+i] == handle then
+			return PARK_HANDLE*256 + i
+		end
+	end
 end
 
 function M.settle(now)
@@ -72,7 +89,12 @@ function M.onDef(rd, now)
 	M.reset()
 	canAck = rd:left() > 0 and bit.band(rd:u8(), 8) ~= 0
 	local here = scmSize()
-	if here ~= size then
+	-- The 81.9e launcher appends native session code after the globals.
+	-- The 10 KiB section has exactly the same world layout as the 8 KiB
+	-- one. Keep the existing wire and save identifier for both clients.
+	parkingGate = here == 7968232 + 10240
+	local sameLayout = parkingGate and size == 7968232 + 8192
+	if here ~= size and not sameLayout then
 		log(string.format('общий мир выключен: main.scm %d байт, сервер знает %d', here, size))
 		return
 	end
@@ -112,6 +134,12 @@ function M.onState(rd, now)
 		if applicable(off, v) then
 			world[off] = v
 			if g then
+				if parkingGate and v == 0 and fields[off] == 'park.model' and g[off / 4] > 0 then
+					-- The driver may be in another game. Retire our reference too,
+					-- or PARK_C destroys the taken car once it is 230 m away.
+					local i = (off - 0x698c) / 4
+					if i > 0 and i < 110 then g[PARKING/4+i] = 0 end
+				end
 				g[off / 4] = v
 				if live or prepared then last[off] = v end
 			end
@@ -133,7 +161,7 @@ end
 
 -- What the world lacks and this game has generated: a group still all zero
 -- is not generated yet and waits.
-local function seeds(g)
+local function seeds(g, parking)
 	local out = {}
 	for _, gr in ipairs(M.groups) do
 		local some, any = {}, false
@@ -143,7 +171,7 @@ local function seeds(g)
 			if v ~= 0 then any = true end
 			if world[off] == nil then some[#some + 1] = {off, v} end
 		end
-		if any then
+		if any and (parking == nil or parking == (gr.name:sub(1,5) == 'park.')) then
 			for _, s in ipairs(some) do
 				out[#out + 1] = s
 				world[s[1]] = s[2]
@@ -172,7 +200,8 @@ function M.prepare(now)
 			end
 			last[off] = v
 		end
-		local seed = seeds(g)
+		-- Parking settings are rolled separately, after the player spawns.
+		local seed = seeds(g, false)
 		if #seed > 0 then
 			if canAck then waiting = now + 4200 end
 			send(1, seed, canAck)
@@ -184,8 +213,37 @@ function M.prepare(now)
 	return true
 end
 
+-- PARK_C rolls models and even the location of some slots. Never publish
+-- that local reroll as a change to an already populated street. In an
+-- empty world, wait for the same seed acknowledgement used for camps.
+local function prepareParking(base, now)
+	if not parkingGate or base == 0 or mem.i32(base+PARKING) ~= -1 then return false end
+	if waiting and now < waiting then return true end
+	local g = globals()
+	if not parkingPending and #offs > 0 then
+		local seed = seeds(g, true)
+		if #seed > 0 then
+			send(1, seed, canAck)
+			if canAck then
+				parkingPending, waiting = true, now + 4200
+				return true
+			end
+		end
+	end
+	for _, off in ipairs(offs) do
+		local v = world[off]
+		if v ~= nil and fields[off]:sub(1,5) == 'park.' then
+			g[off/4], last[off] = v, v
+		end
+	end
+	parkingPending, waiting = false, nil
+	mem.wi32(base+PARKING, 0)
+	return false
+end
+
 -- dead: the local player is dead, the run is about to start over.
 function M.step(now, inWorld, dead)
+	if parkingGate and prepareParking(mem.scmBase(), now) then return end
 	if #offs == 0 then return end
 	if not inWorld then
 		wasIn, live = false, false

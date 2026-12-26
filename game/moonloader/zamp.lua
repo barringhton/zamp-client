@@ -262,8 +262,14 @@ function account.receive(rd)
 	local a=account
 	-- The server arms exactly one continuation when it accepts boarding.
 	-- Let SALVAT show the entire ending before asking for the new loadout.
-	if rd:left()==4 then
-		if a.ready and rd:u32()==a.version then a.extracted=true end
+	if rd:left()==4 or rd:left()==15 then
+		if a.ready and not a.extracted and rd:u32()==a.version then
+			if rd:left()>0 then
+				local id,vehicle,model,site=rd:u32(),rd:u32(),rd:u16(),rd:u8()
+				if not W.boardPassenger(id,vehicle,model,site,info.map) then return end
+			end
+			a.extracted=true
+		end
 		return
 	end
 	local continuing=a.claim~=nil
@@ -327,16 +333,13 @@ function account.statsOnly(now,final)
 		a.lastStats=body
 	end
 end
-function account.snapshot(now,final)
+function account.gear(aboard)
 	local a=account
-	if not a.ready then return end
-	if a.extracted or W.dead() or W.extractionState() or not boot.inWorld() then return a.statsOnly(now,final) end
-	if now<a.next then return end
 	local p=mem.playerPed()
 	if p==0 or mem.f32(p+mem.P_HEALTH)<=0 then return end
 	-- Bit 7 means "keep the previous safe spawn" in protocol v4.
 	local slot=math.min(12,mem.u8(p+mem.P_SLOT))
-	local w=P.writer(960):u32(a.version):u8(slot+(W.unsafeSpawn() and 128 or 0))
+	local w=P.writer(aboard and 200 or 960):u32(a.version):u8(slot+((aboard or W.unsafeSpawn()) and 128 or 0))
 	local base=mem.scmBase()
 	if base==0 then return end
 	w:f32(math.min(10000,math.max(0,mem.f32(base+0xc330))))
@@ -355,6 +358,16 @@ function account.snapshot(now,final)
 		w:u8(id>=0 and id<=255 and id or 0):u32(ammo):u16(math.min(65535,ammo,mem.u32(b+8)))
 	end
 	a.writeSkills(w,base)
+	if aboard then return w:string() end
+	return w,base,p
+end
+function account.snapshot(now,final)
+	local a=account
+	if not a.ready then return end
+	if a.extracted or W.dead() or W.extractionState() or not boot.inWorld() then return a.statsOnly(now,final) end
+	if now<a.next then return end
+	local w,base,p=a.gear(false)
+	if not w then return end
 	local ok,err=pcall(garage.save,net,a.version,base,p,final)
 	if not ok then ui.log('ZAMP: garage save '..tostring(err)) end
 	if now>=a.statsAt then
@@ -378,7 +391,7 @@ end
 function account.localize()
 	ui.inventoryLabels()
 	names.localizeMenu(info.auto,i18n.menuEnglish(info.auto))
-	if ui.boardKey then ui.dockLabel(ui.boardKey) end
+	if ui.boardKey then ui.dockLabel(ui.boardKey,ui.boardTransport) end
 	if info.auto==0 then
 		setGxtEntry('ZWHELP',ui.nativeText('~g~W / S~w~   Выбор фракции~n~~b~Пробел~w~   Подтвердить',
 			'~g~W / S~w~   Select faction~n~~b~Space~w~   Confirm'))
@@ -1612,7 +1625,7 @@ function main()
 				local pingEvery = #pongs < 4 and 250 or 1000
 				if now - lastPing > pingEvery or (W.pauseSent and not boot.menuOn()) then ping(now) end
 				local dead = W.dead()
-				if account.ready and account.hasRescue() then pcall(W.watchEscape) end
+				if account.ready and account.hasRescue() then pcall(W.watchEscape,account.gear) end
 				account.step(now,dead)
 				local inWorld = account.ready and boot.inWorld()
 				local loading = boot.loading(now / 1000)
@@ -1648,7 +1661,7 @@ function main()
 				if boot.inWorld() then
 					ui.helpVisible=boot.call('isHelpMessageBeingDisplayed')
 					pcall(fixes.trimAudio)
-					pcall(ui.drawTags, W.players, W.ents, W.serverNow(), info.mode)
+					if not W.extractionState() then pcall(ui.drawTags, W.players, W.ents, W.serverNow(), info.mode) end
 					pcall(seat.frame, info.map, windowFocused() and not ui.typing() and not boot.menuOn())
 					local ok, err = pcall(group.drawSquad, W.players)
 					if ok == false then ui.log('отряд: ' .. tostring(err)) end
