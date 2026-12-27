@@ -39,6 +39,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Version resource build failed ($LASTEXITCODE)" }
     & cl.exe /nologo /O2 /MT /LD /W3 zamp_dll.c "/Fe:$out\zamp.dll" /link zamp.res user32.lib winhttp.lib /IMPLIB:zamp.lib /OPT:REF /OPT:ICF
     if ($LASTEXITCODE -ne 0) { throw "DLL build failed ($LASTEXITCODE)" }
+    & "$PSScriptRoot\verify_modules.ps1" -Dll "$out\zamp.dll"
     Get-Item -LiteralPath "$out\zamp.dll" | Select-Object Name, Length, LastWriteTime
 } finally {
     Pop-Location
