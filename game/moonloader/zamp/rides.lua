@@ -212,6 +212,7 @@ function R.start(c,action,seat)
 		current.driverLatched=true
 	end
 	if c.remoteDoors then c.remoteDoors[door+2]=nil end
+	if c.shownDoors then c.shownDoors[door+2]=nil end
 	if c.doorTasks then c.doorTasks[door+2]=nil end
 	net:sendReliable(P.EVENT,P.writer(32):u8(P.EV_CARACT):f32(x):f32(y):f32(z)
 		:u32(W.myId()):u32(c.id):u8(action):u8(door):string())
@@ -240,8 +241,18 @@ end
 function R.task(c,ped,door)
 	if not c or not ped.id or not door or door<0 or door>3 then return end
 	local now=clock()
+	if c.shownDoors then c.shownDoors[door+2]=nil end
 	c.doorTasks=c.doorTasks or {}
 	c.doorTasks[door+2]={ped=ped.id,at=now,last=now}
+end
+
+-- A passenger's on-foot state can arrive a full exit animation after the
+-- vehicle samples. In that case the observer has already seen the door
+-- open and must not run a second leave task on the same seat.
+function R.shownDoor(c,seat)
+	if not c or not c.shownDoors or not seat or seat>3 then return false end
+	local at=c.shownDoors[seat+2]
+	return at and clock()-at<850
 end
 
 function R.taskDoor(c,i,now)
@@ -250,13 +261,14 @@ function R.taskDoor(c,i,now)
 	if not t then return false end
 	local ped=W.ents[t.ped]
 	if now-t.at<5800 and ped and ped.copy and ped.made and
-		((ped.carAct and ped.carActCar==c.id) or (ped.exitTryAt and ped.exitTryAt>now)) then
+		((ped.carAct and ped.carActCar==c.id) or (ped.exitTryAt and ped.exitTryAt>now)
+			or (ped.seatWait and ped.seatWait.car==c.id and now<ped.seatWait.untilAt)) then
 		t.last=now
 		return true
 	end
-	if now-t.last<480 and mem.u8(c.ptr+mem.V_DOORS+i)==0 and R.ratio(c.ptr,i)<0.02 then
-		return true
-	end
+	-- The seat flag flips before GTA finishes closing the door. Do not
+	-- rewind a partly open hinge with an earlier network sample either.
+	if now-t.last<480 then return true end
 	c.doorTasks[i]=nil
 	return false
 end

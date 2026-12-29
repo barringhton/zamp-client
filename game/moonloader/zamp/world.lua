@@ -1456,6 +1456,7 @@ function proj.playCarAction(pedId, carId, act, seat)
 		end
 	elseif act == 3 then
 		if mem.pedInCar(r.ptr) ~= cr.ptr or r.exitTryAt then return end
+		if rides.shownDoor(cr,mem.seatOf(cr.ptr,r.ptr)) then return end
 		r.seatWait=nil
 		r.carAct, r.carActCar, r.carActUntil = 3, carId, clock() + 2200
 		rides.task(cr,r,seat)
@@ -1519,7 +1520,9 @@ function esc.join(use)
 	if not esc.shared or not esc.call or not W.live or deadAt or esc.waiting then return end
 	if use then
 		if now<(esc.use or 0) then return end
-		esc.use=now+1000
+		-- The first swimming request can beat the movement packet that
+		-- says we reached the water. Retry before the boat departs.
+		esc.use=now+(use==2 and 300 or 1000)
 	elseif esc.joined and now-esc.joined<10000 then return end
 	esc.joined=now
 	net:sendReliable(P.EVENT,P.writer(6):u8(P.EV_RESCUE_JOIN):u32(esc.call):u8(use or 0):string()..(use and esc.gear or ''))
@@ -2021,7 +2024,10 @@ local function touch(key, kind, ptr, handle, now)
 		if key ~= 0 and kind ~= P.PICKUP then r.anchor = anchorOf(kind, ptr, handle) end
 		-- The SCM handle array already knows a new special's type. Refresh
 		-- it once for the batch, before the first NEW can call it a common.
-		if kind==P.PED and key~=0 and mem.i32(ptr+mem.P_TYPE)==23 then spec.at=-1e9 end
+		if kind==P.PED and key~=0 and mem.i32(ptr+mem.P_TYPE)==23 then
+			spec.at=-1e9
+			r.bornAt=now
+		end
 		if kind==P.VEH then
 			r.garageSlot=W.restoredCars[handle] or (rides.enabled and rides.garageSlot(handle,mem.model(ptr)))
 			W.restoredCars[handle]=nil
@@ -2302,8 +2308,91 @@ local function modelOf(r)
 	return mem.model(r.ptr)
 end
 
-local function announce(r)
+-- The native outdoor generators only measure distance from PLAYER_ACTOR.
+-- When players separate, the 165..230 m car ring or the infected spawn
+-- ring can run straight through a teammate. Reject that roll at its normal
+-- wait point, before the script commits the handle. Never move an actor,
+-- remove a parked vehicle or change the population of a scripted wave.
+function zh.nearPeer(x,y,z,radius)
+	for i=1,#remotes do
+		local peer=remotes[i]
+		local sample=peer.samples and peer.samples[#peer.samples]
+		if sample and not sample.dead and (sample.area or 0)==0 and math.abs(sample.z-z)<12
+			and (sample.x-x)^2+(sample.y-y)^2<radius*radius then return true end
+	end
+	return false
+end
+
+function zh.guardSpawns()
+	if #remotes==0 or not proj.allNpcRadar() or esc.call or mem.u8(zh.CURR_AREA)~=0 then return end
+	local pp=mem.playerPed()
+	if pp==0 then return end
+	local px,py=mem.pos(pp)
+	if not px then return end
+	local split=false
+	for i=1,#remotes do
+		local r=remotes[i]
+		local d=(px-r.lx)^2+(py-r.ly)^2
+		if d>20*20 and d<320*320 then split=true; break end
+	end
+	if not split then return end
+	local base=mem.scmBase()
+	if base==0 or mem.i32(base+0xd720)~=0 then return end -- scripted coordinates
+	-- ZA 81.9e. Check both the wait continuations and the native retry
+	-- paths. Different script builds must not run this adjustment.
+	local cars=mem.u32(base+0xfed72)==0x000400d6 and mem.u32(base+0xfed76)==0x0103056e
+		and mem.u32(base+0xfedf4)==0x9001004f and mem.u32(base+0xfedf7)==0x101890
+	local common=mem.u32(base+0x1ef61c)==0x00030001 and mem.u32(base+0x1ef621)==0x37010002
+		and mem.u32(base+0x1eef34)==0x00040001
+	if not cars and not common then return end
+	local s=mem.u32(mem.ACTIVE_SCRIPTS)
+	for n=1,4000 do
+		if s==0 then break end
+		local ip=mem.u32(s+20)-base
+		if cars and ip==0xfed72 and mem.u16(s+0x38)==0 then
+			-- BRK_CAR local 1@ is an unpublished, invisible test car.
+			-- Take the same CAR_DST branch as a failed ground check.
+			local h=mem.i32(s+0x40)
+			local p=mem.fromHandle(mem.VEH_POOL,mem.VEH_SIZE,h)
+			if p and bit.band(mem.u8(p+mem.E_FLAGS),0x80)==0 and mem.u32(p+mem.V_DRIVER)==0 then
+				local x,y,z=mem.pos(p)
+				if x and zh.nearPeer(x,y,z,55) then mem.w32(s+20,base+0xfedf4) end
+			end
+		elseif common and ip==0x1ef621 and mem.u16(s+0x38)==0 then
+			-- ZOMBSYS has picked 2@..4@, but hasn't reserved the model or
+			-- created a ped yet. Keep the two scripted event slots intact.
+			local slot=mem.i32(s+0x9c)
+			if slot>=0 and slot<20 and not (slot==19 and mem.i32(base+0xef14)==2)
+				and not (slot==18 and mem.i32(base+0xef18)==2)
+				and zh.nearPeer(mem.f32(s+0x44),mem.f32(s+0x48),mem.f32(s+0x4c),32) then
+				mem.w32(s+20,base+0x1eef34)
+			end
+		end
+		s=mem.u32(s)
+	end
+end
+
+local function announce(r,occupied,now)
 	if r.announceAt and clock()<r.announceAt then return end
+	-- BRK_CAR tests an invisible candidate and discards bad placements.
+	-- Give the infected their initial roof check too, but never wait for
+	-- the owner's camera: Loop 3 can keep a live zombie hidden off screen.
+	if not r.id and r.key~=0 and not r.garageSlot then
+		if r.kind==P.VEH and r.ptr~=occupied and mem.u32(r.ptr+mem.V_DRIVER)==0 then
+			if bit.band(mem.u8(r.ptr+mem.E_FLAGS),0x80)==0 then
+				r.placing=true
+				return
+			end
+			if r.placing then
+				-- A released car may be culled by the engine immediately
+				-- after BRK_CAR's check, while CAR_ALP is still fading it in.
+				if r.placing==true then r.placing=now+400 end
+				if now<r.placing then return end
+				r.placing=nil
+			end
+		elseif r.bornAt and now-r.bornAt<200 and not spec.map[r.handle]
+			and bit.band(mem.u8(r.ptr+mem.E_FLAGS),0x80)==0 then return end
+	end
 	local state = blobOf(r)
 	if not state then return end
 	r.model = modelOf(r)
@@ -2460,7 +2549,7 @@ local function sendOwned(now)
 				-- a body left from a twin: the other game shows its own
 				local corpse = r.kind == P.PED and r.key ~= 0 and mem.f32(r.ptr + mem.P_HEALTH) <= 0
 				if not r.pending and not corpse then
-					announce(r)
+					announce(r,occupied,now)
 				elseif r.pending and r.firstStamp and now-r.sentAt<1800 and now-r.sentAt>=30
 					and (not r.earlyAt or now-r.earlyAt>=30) and r.model==modelOf(r) then
 					-- The first bind may need a retransmission. Waiting for it
@@ -2474,7 +2563,7 @@ local function sendOwned(now)
 				end
 			elseif (r.announceRetry and not r.pending) or r.model ~= modelOf(r) or (r.kind == P.PED and r.spawn ~= spawnOf(r))
 				or (r.kind == P.VEH and now - (r.modAt or 0) > 500 and (function() r.modAt = now; return r.spawn ~= spawnOf(r) end)()) then
-				announce(r)
+				announce(r,occupied,now)
 			else
 				local urgent = r.key==0 and W.resendPlayer or false
 				if r.key==0 then W.resendPlayer=nil end
@@ -2575,7 +2664,7 @@ end
 
 local function giveBack(r)
 	local ptr = r.ptr
-	copyPtr[ptr] = nil
+	if copyPtr[ptr]==r then copyPtr[ptr]=nil end
 	if r.kind == P.PED then
 		local s = r.samples and r.samples[#r.samples]
 		local hp = s and s.hp or 100
@@ -2687,7 +2776,9 @@ local function dropLocal(r, gone, immediate)
 		r.nativeAI=nil
 		if r.id and not gone then net:sendReliable(P.DEL, P.writer(8):u8(1):u32(r.id):string()) end
 		if r.ptr then
-			copyPtr[r.ptr] = nil
+			-- A different body may already occupy this pool slot. Clearing
+			-- its marker makes the next scan announce our own network copy.
+			if copyPtr[r.ptr]==r then copyPtr[r.ptr]=nil end
 			if byPtr[r.ptr] == r then byPtr[r.ptr] = nil end
 		end
 		r.adopted = nil
@@ -2749,7 +2840,7 @@ local function dropLocal(r, gone, immediate)
 	end
 	r.handle, r.ptr, r.made, r.deadDone, r.held, r.given, r.carry, r.animA, r.animB, r.twin = nil
 	r.pauseShield=nil
-	r.carAct,r.seatWait,r.exitTryAt,r.unseat,r.remoteDoors,r.doorTasks,r.heldPose=nil,nil,nil,nil,nil,nil,nil
+	r.carAct,r.seatWait,r.exitTryAt,r.unseat,r.remoteDoors,r.doorTasks,r.shownDoors,r.heldPose=nil,nil,nil,nil,nil,nil,nil,nil
 	r.realMaxHp, r.hadDmg, r.trailerId, r.wheels, r.exploded, r.inCar, r.duck, r.jetpack = nil
 	r.engine, r.lights, r.siren, r.c1, r.c2, r.pj, r.hpSet, r.stuckTo = nil
 end
@@ -3157,7 +3248,7 @@ function W.onOwner(rd,flightID,flightOwner)
 			net:sendReliable(P.CLAIM, P.writer(8):u32(id):u32(r.key):string())
 		end
 		if r.ptr then
-			copyPtr[r.ptr] = nil
+			if copyPtr[r.ptr]==r then copyPtr[r.ptr]=nil end
 			byPtr[r.ptr] = r
 			mem.physFlag(r.ptr, mem.PF_DONT_APPLY_SPEED, false)
 			if r.kind == P.PED and valid(r) then
@@ -3923,6 +4014,10 @@ function proj.applyDoorMotion(r,a,b,k)
 			if not want and a then
 				want=lerp(a.doorAng and a.doorAng[i+1] or 0,b.doorAng and b.doorAng[i+1] or 0,k)
 			end
+			if i>=2 and want and want>0.15 then
+				r.shownDoors=r.shownDoors or {}
+				r.shownDoors[i]=now
+			end
 			if want and math.abs(rides.ratio(ptr,i)-want)>0.005 then
 				local d=ptr+0x5B8+i*0x18
 				if math.abs(mem.f32(d)-mem.f32(d+4))>0.01 then
@@ -3934,10 +4029,32 @@ function proj.applyDoorMotion(r,a,b,k)
 end
 
 proj.undamaged={doors={0,0,0,0,0,0},panels=0,lights=0}
-function W.applyCarDamage(ptr,h,s)
+function W.applyCarDamage(ptr,h,s,ride)
+	local now=ride and clock()
+	local deferred
 	for i = 0, 5 do
 		local want = s.doors[i + 1]
-		if mem.u8(ptr + mem.V_DOORS + i) ~= want then
+		local addr=ptr+mem.V_DOORS+i
+		local cur=mem.u8(addr)
+		if cur~=want and ride then
+			-- 0/1 and 2/3 are the latched/unlatched variants of the same
+			-- panel. GTA's door opcodes play audio, even when a native
+			-- boarding task is already working that hinge. Only rebuild a
+			-- panel if the damage changed. applyDoorMotion owns the angle.
+			local task=rides.taskDoor(ride,i,now)
+			local d=ride.remoteDoors and ride.remoteDoors[i]
+			if want==4 then
+				call('popCarDoor',h,i,false)
+			else
+				if cur==4 or (cur>=2 and want<2) then call('fixCarDoor',h,i) end
+				if want>=2 and (cur<2 or cur==4) then call('damageCarDoor',h,i) end
+				if cur<4 and (task or d and d.untilAt>now) then
+					want=want-want%2+cur%2
+					if want~=s.doors[i+1] then deferred=true end
+				end
+			end
+			if cur~=want then mem.w8(addr,want) end
+		elseif cur~=want then
 			if want == 4 then call('popCarDoor', h, i, false)
 			elseif want == 0 then call('fixCarDoor', h, i)
 			elseif want == 1 then call('openCarDoor', h, i)
@@ -3968,6 +4085,7 @@ function W.applyCarDamage(ptr,h,s)
 			end
 		end
 	end
+	return deferred
 end
 
 local function isPlayerCopy(ptr)
@@ -4558,12 +4676,13 @@ local function driveCopyPed(r, a, b, k, over)
 	elseif r.inCar or mem.pedInCar(ptr) ~= 0 then
 		local curCar = mem.pedInCar(ptr)
 		if curCar ~= 0 and not r.exitTryAt then
-			-- Trigger native door-open + step-out animation whenever s.car drops to 0
-			-- (works even if EV_CARACT didn't arrive first!).
+			-- Recover a missed action only if its hinge hasn't already
+			-- moved in the vehicle stream. Otherwise finish the exit below.
 			local ch = mem.handleOf(mem.VEH_POOL, mem.VEH_SIZE, curCar)
-			if ch then
+			local seat=mem.seatOf(curCar,ptr)
+			if ch and not rides.shownDoor(byPtr[curCar],seat) then
 				r.exitTryAt = clock() + 1800
-				rides.task(byPtr[curCar],r,mem.seatOf(curCar,ptr))
+				rides.task(byPtr[curCar],r,seat)
 				pcall(seats.endDriveBy, ptr)
 				mem.physFlag(ptr, mem.PF_DONT_APPLY_SPEED, false)
 				call('taskLeaveCar', h, ch)
@@ -4844,12 +4963,11 @@ function W.applyRide(r, a, b, k, over)
 	if s.doors then
 		if vclass == 0 or vclass == 1 or vclass == 2 then
 			r.hadDmg = true
-			W.applyCarDamage(ptr,h,s)
+			W.applyCarDamage(ptr,h,s,r)
 		end
 	elseif r.hadDmg then
-		r.hadDmg = nil
 		-- An intact panel or latched door must not repair tyres or reset fire.
-		W.applyCarDamage(ptr,h,proj.undamaged)
+		r.hadDmg=W.applyCarDamage(ptr,h,proj.undamaged,r)
 	end
 	if vclass<=2 and (a.doorAng or b.doorAng) then
 		rides.applyChecks(ptr,s.checks)
@@ -5009,7 +5127,7 @@ local function driveCopyPickup(r, now)
 	local base = s and findTwin(s.x, s.y, s.z, r.model)
 	if base then
 		call('removePickup', r.handle)
-		copyPtr[r.ptr] = nil
+		if copyPtr[r.ptr]==r then copyPtr[r.ptr]=nil end
 		r.twin, r.ptr, r.handle = true, base, nil
 	end
 end
@@ -5730,7 +5848,13 @@ function esc.walkUp()
 	if not x then return false end
 	local u,v,w=unpack(esc.pickup)
 	if esc.transportHandle(esc.transport,esc.vehicleModel)~=0 then u,v,w=mem.pos(ents[esc.transport].ptr) end
-	return u and (x-u)^2+(y-v)^2<=4.5^2 and math.abs(z-w)<=4
+	if not u then return false end
+	local d=(x-u)^2+(y-v)^2
+	if d<=4.5^2 and math.abs(z-w)<=4 then return true end
+	-- At the high SA pier the last few seconds are spent surfacing.
+	-- Extend automatic pickup only in the water, not on the deck above.
+	local boat=esc.vehicleModel==473 or esc.vehicleModel==15242 or esc.vehicleModel==15589
+	return boat and d<=10^2 and math.abs(z-w)<=3 and truthy(call('isCharInWater',PLAYER_PED))
 end
 
 -- The final message contains a network ID, never a native handle. The
@@ -6174,7 +6298,17 @@ function W.frame(now)
 	proj.advanceLaunch(now)
 	proj.preloadCombatAnims()
 	remotePositions(remotes)
+	if W.live then zh.guardSpawns() end
 	W.stage = 'scan'
+	-- Release expired native twins before scanning their replacements.
+	-- Otherwise NEW for the regenerated handle can beat DEL for the old
+	-- one and be mistaken for a second car or camp guard at the same spot.
+	for _,r in pairs(ents) do
+		if r.copy and r.adopted and r.made and not valid(r) then
+			dropLocal(r)
+			r.retryAt=now+200
+		end
+	end
 	pcall(flushPendingDel, now, false)
 	if now - proj.blipAt >= 250 then
 		proj.blipAt = now
